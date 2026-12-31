@@ -1,0 +1,6 @@
+moonlight/
+build/
+Payload/
+*.ipa
+xcodebuild.log
+test_core

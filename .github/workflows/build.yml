@@ -1,0 +1,69 @@
+name: Build IPA
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  MOONLIGHT_COMMIT: adb8372cd374f923b32e4070fb4476aedcc2618a
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Get Moonlight and add the P5R controls
+        run: |
+          git init -q moonlight
+          cd moonlight
+          git remote add origin https://github.com/moonlight-stream/moonlight-ios.git
+          git fetch -q --depth 1 origin "$MOONLIGHT_COMMIT"
+          git checkout -q FETCH_HEAD
+          git submodule update --init --recursive --depth 1
+          git apply --whitespace=nowarn ../p5r-controls.patch
+          python3 setup-deps.py
+
+      - name: Test the touch logic
+        run: |
+          P5R=moonlight/Limelight/Input/P5R
+          cc -std=gnu11 -I$P5R test/test_core.c $P5R/P5RCore.c -o test_core
+          ./test_core
+
+      - name: Build
+        working-directory: moonlight
+        run: |
+          set -o pipefail
+          xcodebuild -version
+          xcodebuild -downloadPlatform iOS
+          xcodebuild -project Moonlight.xcodeproj -scheme Moonlight -configuration Release \
+            -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath ../build \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" \
+            clean build | tee ../xcodebuild.log | grep -E "error|warning: .*P5R|BUILD|\*\*" 
+
+      - name: Package
+        run: |
+          mkdir Payload
+          cp -R build/Build/Products/Release-iphoneos/Moonlight.app Payload/
+          test -f Payload/Moonlight.app/Moonlight
+          zip -qry P5R-Stream.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: P5R-Stream
+          path: |
+            P5R-Stream.ipa
+            xcodebuild.log
+
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "build-${{ github.run_number }}" P5R-Stream.ipa \
+            --title "P5R Stream build ${{ github.run_number }}" --notes "Unsigned IPA for sideloading."
