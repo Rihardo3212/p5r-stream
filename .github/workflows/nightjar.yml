@@ -1,0 +1,83 @@
+name: Build Nightjar P5R
+
+on:
+  push:
+    branches: [main]
+    paths: [nightjar-p5r.patch, .github/workflows/nightjar.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  NIGHTJAR_COMMIT: d753d0e0917ad715ec5742212dbd1325cdb6c7e3
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 120
+    env:
+      # The same settings as Nightjar's own device build
+      RUBYLIGHT_NETWORK_SDKS: '1'
+      IPHONEOS_DEPLOYMENT_TARGET: '16.0'
+      RUSTUP_TOOLCHAIN: '1.98.1'
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: '16'
+    defaults:
+      run:
+        working-directory: nightjar/protocol
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Get Nightjar and add the P5R controls
+        working-directory: .
+        run: |
+          git init -q nightjar
+          cd nightjar
+          git remote add origin https://github.com/RamazanKara/nightjar.git
+          git fetch -q --depth 1 origin "$NIGHTJAR_COMMIT"
+          git checkout -q FETCH_HEAD
+          git apply --whitespace=nowarn ../nightjar-p5r.patch
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: '1.27.5'
+          cache: false
+
+      - name: Install build tools
+        run: |
+          bash ../scripts/install-apple-build-tools.sh nasm
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal --no-self-update
+          rustup target add aarch64-apple-ios
+
+      - name: Test the controls
+        run: cargo test --locked -p nightjar-p5r
+
+      - uses: actions/cache@v5
+        id: media
+        with:
+          path: nightjar/protocol/target/ios-native/iphoneos-*/prefix
+          key: media-${{ env.NIGHTJAR_COMMIT }}
+
+      - name: Build the media libraries
+        if: steps.media.outputs.cache-hit != 'true'
+        run: bash desktop-media/ios-deps.sh "$PWD/target/ios-native" iphoneos arm64
+
+      - name: Build and verify the IPA
+        run: |
+          python3 desktop/package-ios.py --ipa
+          ipa=$(ls target/aarch64-apple-ios/release/Nightjar-*-ios-arm64.ipa)
+          python3 desktop/tests/verify_ios_bundle.py --platform device --arch arm64 "$ipa"
+          cp "$ipa" "$GITHUB_WORKSPACE/Nightjar-P5R.ipa"
+
+      - name: Library build log
+        if: failure()
+        run: tail -n 60 target/ios-deps-*.log || true
+
+      - name: Release
+        working-directory: .
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "nightjar-${{ github.run_number }}" Nightjar-P5R.ipa \
+            --title "Nightjar P5R build ${{ github.run_number }}" --notes "Nightjar with the Persona 5 Royal touch controls, for sideloading."

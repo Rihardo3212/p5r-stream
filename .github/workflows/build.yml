@@ -1,8 +1,9 @@
-name: Build IPA
+name: Build P5R Stream (Moonlight)
 
 on:
   push:
     branches: [main]
+    paths: [p5r-controls.patch, test/**, .github/workflows/build.yml]
   workflow_dispatch:
 
 permissions:

@@ -6028,10 +6028,10 @@ index e2b3798..8d1d200 100644
      for (UITouch* touch in touches) {
 diff --git a/Limelight/Input/P5R/P5RCore.c b/Limelight/Input/P5R/P5RCore.c
 new file mode 100644
-index 0000000..3d284f1
+index 0000000..4e7e9c9
 --- /dev/null
 +++ b/Limelight/Input/P5R/P5RCore.c
-@@ -0,0 +1,443 @@
+@@ -0,0 +1,504 @@
 +//  P5RCore.c - see P5RCore.h. GPLv3.
 +#include "P5RCore.h"
 +#include <math.h>
@@ -6039,54 +6039,74 @@ index 0000000..3d284f1
 +#include <string.h>
 +
 +// ---- Tuning: change these to taste --------------------------------------
-+static const float  CAMERA_PX_PER_SEC = 620.0f; // swipe speed that equals a fully pushed stick (lower = faster camera)
-+static const float  CAMERA_MIN = 0.28f;         // jumps over the game's stick dead zone
-+static const float  CAMERA_BACKLOG = 90.0f;     // how far the camera may keep turning after a fast flick
++static const float  CAMERA_RADIUS = 62.0f;      // finger travel for the fastest turn (higher = slower, finer camera)
++static const float  CAMERA_DEAD = 5.0f;
++static const float  CAMERA_MIN = 0.20f;         // jumps over the game's stick dead zone
++static const float  CAMERA_CURVE = 1.6f;        // above 1: small movements turn more gently
++static const float  CAMERA_UP_DOWN = 0.70f;     // up and down turn slower than left and right
++static const double CAMERA_SMOOTH = 0.035;      // seconds to follow a sudden movement
 +static const float  STICK_DEAD = 0.10f;
 +static const float  STICK_SPLIT = 0.42f;        // left part of the screen that is the movement stick
-+static const float  SWIPE_STEP = 32.0f;         // finger travel per menu step
++static const float  FIRST_STEP = 24.0f;         // finger travel to the first menu step
++static const float  SWIPE_STEP = 40.0f;         // and to each one after it
 +static const float  TAP_SLOP = 12.0f;
-+static const double MIN_PRESS = 0.06;           // quick taps are held this long so the game sees them
-+static const double PULSE_ON = 0.055, PULSE_OFF = 0.045;
++static const double MIN_PRESS = 0.07;           // quick taps are held this long so the game sees them
++static const double PULSE_ON = 0.07, PULSE_OFF = 0.06;
 +static const double DOUBLE_TAP = 0.30, LATCH_HOLD = 0.35, EXIT_HOLD = 0.8;
 +
 +enum { R_NONE, R_BUTTON, R_STICK, R_CAMERA, R_SWIPE, R_TAB, R_EXIT };
 +
++// Where the game draws on a 16:9 picture: calendar top left, goals top right, minimap on the
++// right between x 640-770 and y 165-290, party in the bottom right corner. Keep those free.
 +static const p5r_button EXPLORE[] = {
-+    {"action","ACTION",     752,296,88, 4, P5R_A,     P5R_HOLD, true},
-+    {"dash",  "DASH",       650,330,64,11, P5R_RT,    P5R_LATCH,false},
-+    {"eye",   "THIRD EYE",  660,234,58,23, P5R_LT,    P5R_HOLD, false},
-+    {"hook",  "HOOK",       748,190,54,37, P5R_LB,    P5R_HOLD, false},
-+    {"menu",  "MENU",       790, 46,46, 5, P5R_Y,     P5R_OPEN_MENU,false},
-+    {"map",   "MAP",        726, 46,46, 9, P5R_RB,    P5R_HOLD, false},
-+    {"chat",  "CHAT / HEAL",662, 46,46,14, P5R_X,     P5R_HOLD, false},
-+    {"save",  "SAVE",        88, 46,42,17, P5R_START, P5R_HOLD, false},
++    {"action","ACTION",    812,316,78, 4, P5R_A,     P5R_HOLD, true, 0},
++    {"dash",  "DASH",      598,342,64,11, P5R_RT,    P5R_LATCH,false,0},
++    {"eye",   "THIRD EYE", 588,254,56,23, P5R_LT,    P5R_HOLD, false,0},
++    {"hook",  "HOOK",      816,104,52,37, P5R_LB,    P5R_HOLD, false,0},
++    {"chat",  "CHAT",      350, 64,40,14, P5R_X,     P5R_HOLD, false,0},
++    {"map",   "MAP",       408, 64,40, 9, P5R_RB,    P5R_GOTO, false,P5R_MAP},
++    {"menu",  "MENU",      466, 64,40, 5, P5R_Y,     P5R_GOTO, false,P5R_MENU},
++    {"save",  "SAVE",      524, 64,40,17, P5R_START, P5R_HOLD, false,0},
 +};
 +static const p5r_button BATTLE[] = {
-+    {"attack", "ATTACK / OK", 756,300,88, 4, P5R_A,    P5R_HOLD,true},
-+    {"persona","PERSONA",     650,330,66,11, P5R_Y,    P5R_HOLD,false},
-+    {"item",   "ITEM",        660,232,58,23, P5R_X,    P5R_HOLD,false},
-+    {"guard",  "GUARD / BACK",750,188,56,37, P5R_B,    P5R_HOLD,false},
-+    {"gun",    "GUN",         112,312,70,29, P5R_UP,   P5R_HOLD,false},
-+    {"baton",  "BATON",       206,332,56,31, P5R_RT,   P5R_HOLD,false},
-+    {"assist", "ASSIST",      104,216,54,41, P5R_RB,   P5R_HOLD,false},
-+    {"analyze","ANALYZE",      90, 46,44, 5, P5R_LB,   P5R_HOLD,false},
-+    {"tactics","TACTICS",     156, 46,44, 9, P5R_LT,   P5R_HOLD,false},
-+    {"rush",   "RUSH",        790, 46,44,14, P5R_START,P5R_HOLD,false},
-+    {"show",   "SHOWTIME",    722, 46,44,17, P5R_VIEW, P5R_HOLD,false},
++    {"attack", "ATTACK / OK", 756,300,88, 4, P5R_A,    P5R_HOLD,true,0},
++    {"persona","PERSONA",     650,330,66,11, P5R_Y,    P5R_HOLD,false,0},
++    {"item",   "ITEM",        660,232,58,23, P5R_X,    P5R_HOLD,false,0},
++    {"guard",  "GUARD / BACK",750,188,56,37, P5R_B,    P5R_HOLD,false,0},
++    {"gun",    "GUN / UP",    112,312,70,29, P5R_UP,   P5R_HOLD,false,0},
++    {"down",   "NEXT / DOWN", 196,250,52,12, P5R_DOWN, P5R_HOLD,false,0},
++    {"baton",  "BATON",       206,334,56,31, P5R_RT,   P5R_HOLD,false,0},
++    {"assist", "ASSIST",      100,212,54,41, P5R_RB,   P5R_HOLD,false,0},
++    {"analyze","ANALYZE",      90, 46,44, 5, P5R_LB,   P5R_HOLD,false,0},
++    {"tactics","TACTICS",     156, 46,44, 9, P5R_LT,   P5R_HOLD,false,0},
++    {"rush",   "RUSH",        790, 46,44,14, P5R_START,P5R_HOLD,false,0},
++    {"show",   "SHOWTIME",    722, 46,44,17, P5R_VIEW, P5R_HOLD,false,0},
 +};
 +static const p5r_button TALK[] = {
-+    {"rush","SKIP",790,46,46, 5, P5R_START,P5R_HOLD,false},
-+    {"auto","AUTO",726,46,46, 9, P5R_X,    P5R_HOLD,false},
-+    {"log", "LOG",  88,46,46,14, P5R_L3,   P5R_HOLD,false},
++    {"rush","SKIP",790, 46,46, 5, P5R_START,P5R_HOLD,false,0},
++    {"auto","AUTO",726, 46,46, 9, P5R_X,    P5R_HOLD,false,0},
++    {"log", "LOG",  88, 46,46,14, P5R_L3,   P5R_HOLD,false,0},
++    {"up",  "",    816,190,46,20, P5R_UP,   P5R_HOLD,false,0},
++    {"down","",    816,252,46,21, P5R_DOWN, P5R_HOLD,false,0},
 +};
 +static const p5r_button MENU[] = {
-+    {"ok",   "OK",     756,300,88, 4, P5R_A,    P5R_HOLD,true},
-+    {"back", "BACK",   652,332,62,11, P5R_B,    P5R_HOLD,false},
-+    {"info", "DETAILS",676,232,54,23, P5R_X,    P5R_HOLD,false},
-+    {"more", "MORE",   754,188,50,37, P5R_Y,    P5R_HOLD,false},
-+    {"left", "PAGE",    90, 46,46, 5, P5R_LB,   P5R_HOLD,false},
-+    {"right","PAGE",   790, 46,46, 9, P5R_RB,   P5R_HOLD,false},
++    {"ok",   "OK",     756,300,88, 4, P5R_A,    P5R_HOLD,true,0},
++    {"back", "BACK",   652,332,62,11, P5R_B,    P5R_HOLD,false,0},
++    {"info", "DETAILS",676,232,54,23, P5R_X,    P5R_HOLD,false,0},
++    {"more", "MORE",   754,188,50,37, P5R_Y,    P5R_HOLD,false,0},
++    {"left", "PAGE",    90, 46,46, 5, P5R_LB,   P5R_HOLD,false,0},
++    {"right","PAGE",   790, 46,46, 9, P5R_RB,   P5R_HOLD,false,0},
++    {"up",   "",       116,216,50,20, P5R_UP,   P5R_HOLD,false,0},
++    {"down", "",       116,324,50,21, P5R_DOWN, P5R_HOLD,false,0},
++    {"left", "",        62,270,50,22, P5R_LEFT, P5R_HOLD,false,0},
++    {"right","",       170,270,50,24, P5R_RIGHT,P5R_HOLD,false,0},
++};
++// The full map fills the left two thirds of the screen
++static const p5r_button MAPS[] = {
++    {"back", "CLOSE", 800,318,74, 4, P5R_B,  P5R_GOTO,true, P5R_EXPLORE},
++    {"ok",   "OK",    712,346,52,11, P5R_A,  P5R_HOLD,false,0},
++    {"left", "PREV",  716,254,48, 5, P5R_LB, P5R_HOLD,false,0},
++    {"right","NEXT",  800,218,48, 9, P5R_RB, P5R_HOLD,false,0},
 +};
 +#define N(a) ((int)(sizeof(a) / sizeof((a)[0])))
 +
@@ -6096,6 +6116,7 @@ index 0000000..3d284f1
 +        case P5R_BATTLE:  return N(BATTLE);
 +        case P5R_TALK:    return N(TALK);
 +        case P5R_MENU:    return N(MENU);
++        case P5R_MAP:     return N(MAPS);
 +        default:          return 0;
 +    }
 +}
@@ -6105,14 +6126,16 @@ index 0000000..3d284f1
 +        case P5R_EXPLORE: return &EXPLORE[i];
 +        case P5R_BATTLE:  return &BATTLE[i];
 +        case P5R_TALK:    return &TALK[i];
-+        default:          return &MENU[i];
++        case P5R_MENU:    return &MENU[i];
++        default:          return &MAPS[i];
 +    }
 +}
 +
 +// ---- Layout ---------------------------------------------------------------
 +// Buttons keep their distance to the nearest left/right and top/bottom edge.
 +void p5r_button_frame(const p5r_core* c, const p5r_button* b, float* x, float* y, float* d) {
-+    *x = b->x > 437 ? c->w - (874 - b->x) * c->s : b->x * c->s;
++    if (b->y <= 120 && b->x > 300 && b->x < 574) *x = c->w / 2 + (b->x - 437) * c->s;   // below the tabs
++    else *x = b->x > 437 ? c->w - (874 - b->x) * c->s : b->x * c->s;
 +    *y = b->y > 120 ? c->h - (402 - b->y) * c->s : b->y * c->s;
 +    *d = b->d * c->s;
 +}
@@ -6139,7 +6162,8 @@ index 0000000..3d284f1
 +    memset(c->linger, 0, sizeof(c->linger));
 +    memset(c->latched, 0, sizeof(c->latched));
 +    c->pulseCount = 0;
-+    c->pendX = c->pendY = 0;
++    c->camTouch = 0;
++    c->camX = c->camY = 0;
 +    c->exitStart = 0;
 +}
 +void p5r_set_mode(p5r_core* c, p5r_mode m) {
@@ -6151,6 +6175,7 @@ index 0000000..3d284f1
 +    memcpy(c->pulses, pulses, sizeof(pulses));
 +    c->pulseCount = n;
 +    c->mode = m;
++    c->hidden = false;
 +    c->events |= P5R_EV_MODE;
 +}
 +
@@ -6170,6 +6195,7 @@ index 0000000..3d284f1
 +    c->pulses[c->pulseCount++] = flags;
 +}
 +static int hit_button(const p5r_core* c, float px, float py) {
++    if (c->hidden) return -1;
 +    int best = -1; float bestDist = 1;
 +    for (int i = 0; i < p5r_button_count(c->mode); i++) {
 +        float x, y, d;
@@ -6178,6 +6204,35 @@ index 0000000..3d284f1
 +        if (dist < bestDist) { bestDist = dist; best = i; }
 +    }
 +    return best;
++}
++
++// The newest finger that moves the view has it
++static void camera_start(p5r_core* c, const p5r_touch* t) {
++    c->camTouch = t->id;
++    c->camBaseX = t->x;
++    c->camBaseY = t->y;
++}
++
++// A swipe through a menu. The finger pulls an anchor along and each step is one press, sent at a
++// speed the game can follow. The same distance is always the same number of steps, fast or slow.
++static void swipe_steps(p5r_core* c, p5r_touch* t, double now) {
++    float ox = t->x - t->x0, oy = t->y - t->y0;
++    float step = (t->stepped ? SWIPE_STEP : FIRST_STEP) * c->s;
++    if (t->axis == 0) {
++        if (fmaxf(fabsf(ox), fabsf(oy)) < step) return;
++        t->axis = fabsf(ox) > fabsf(oy) ? 1 : 2;
++    }
++    float* anchor = t->axis == 1 ? &t->x0 : &t->y0;
++    float at = t->axis == 1 ? t->x : t->y, off = at - *anchor;
++    if (fabsf(off) < step || c->pulseCount > 0) return;
++    pulse(c, t->axis == 1 ? (off > 0 ? P5R_RIGHT : P5R_LEFT) : (off > 0 ? P5R_DOWN : P5R_UP), now);
++    c->events |= P5R_EV_TICK;
++    t->stepped = t->moved = true;
++    *anchor += off > 0 ? step : -step;
++    // A fast finger leaves the anchor behind. Keep it close, so turning back works at once.
++    float far = 2.5f * SWIPE_STEP * c->s;
++    off = at - *anchor;
++    if (fabsf(off) > far) *anchor = at - (off > 0 ? far : -far);
 +}
 +
 +void p5r_down(p5r_core* c, uintptr_t id, float x, float y, double now) {
@@ -6190,13 +6245,19 @@ index 0000000..3d284f1
 +    t->id = id; t->x0 = t->x = x; t->y0 = t->y = y; t->t0 = now;
 +
 +    float cx, cy;
-+    for (int i = 0; i < P5R_MODE_COUNT; i++) {
++    for (int i = 0; i < P5R_TAB_COUNT; i++) {
 +        p5r_tab_center(c, i, &cx, &cy);
 +        if (fabsf(x - cx) <= 32 * c->s && y <= cy + 22 * c->s) {
 +            t->role = R_TAB;
 +            if (i != (int)c->mode) {
 +                p5r_set_mode(c, (p5r_mode)i);   // clears every touch
 +                c->events |= P5R_EV_PRESS;
++            } else {
++                // Tapping the open tab again clears the screen of buttons, and brings them back
++                bool hide = !c->hidden;
++                p5r_reset(c);
++                c->hidden = hide;
++                c->events |= P5R_EV_PRESS | P5R_EV_MODE;
 +            }
 +            return;
 +        }
@@ -6212,10 +6273,10 @@ index 0000000..3d284f1
 +    if (b >= 0) {
 +        const p5r_button* btn = p5r_get_button(c->mode, b);
 +        c->events |= P5R_EV_PRESS;
-+        if (btn->kind == P5R_OPEN_MENU) {
++        if (btn->kind == P5R_GOTO) {
 +            t->role = R_NONE;
 +            pulse(c, btn->flags, now);
-+            p5r_set_mode(c, P5R_MENU);
++            p5r_set_mode(c, btn->target);
 +            return;
 +        }
 +        t->role = R_BUTTON; t->index = b;
@@ -6224,14 +6285,14 @@ index 0000000..3d284f1
 +        if (btn->kind == P5R_LATCH) { t->axis = !c->latched[b]; c->latched[b] = true; }
 +        return;
 +    }
-+    if (c->mode == P5R_EXPLORE) {
++    if (c->mode == P5R_EXPLORE || c->mode == P5R_MAP) {
 +        if (x < c->w * STICK_SPLIT) {
 +            if (has_role(c, R_STICK)) { t->role = R_NONE; return; }
 +            t->role = R_STICK;
 +            c->stickBaseX = x; c->stickBaseY = y;
 +        } else {
 +            t->role = R_CAMERA;
-+            c->pendX = c->pendY = 0;
++            camera_start(c, t);
 +        }
 +    } else {
 +        t->role = R_SWIPE;
@@ -6244,11 +6305,9 @@ index 0000000..3d284f1
 +    p5r_touch* t = find(c, id);
 +    if (t == NULL) return;
 +    c->lastInput = now;
-+    float dx = x - t->x, dy = y - t->y;
-+    if (hypotf(x - t->x0, y - t->y0) > TAP_SLOP && !t->moved && t->role != R_SWIPE) {
-+        t->moved = true;
-+        dx = dy = 0;   // do not jump by the slop distance
-+    }
++    t->x = x; t->y = y;
++    bool started = false;
++    if (hypotf(x - t->x0, y - t->y0) > TAP_SLOP && !t->moved && t->role != R_SWIPE) t->moved = started = true;
 +    switch (t->role) {
 +        case R_STICK: {
 +            // The base follows a finger that runs past the rim
@@ -6259,33 +6318,18 @@ index 0000000..3d284f1
 +        case R_BUTTON:
 +            // Like in mobile games, dragging off a button also turns the camera
 +            if (c->mode != P5R_EXPLORE) break;
++            if (started) camera_start(c, t);
 +            // fall through
 +        case R_CAMERA:
-+            if (t->moved) {
-+                float m = CAMERA_BACKLOG * c->s;
-+                c->pendX = clampf(c->pendX + dx, m);
-+                c->pendY = clampf(c->pendY + dy, m);
++            if (c->camTouch == t->id) {
++                // A small stick under the finger. Its base follows, so turning back works at once.
++                float r = CAMERA_RADIUS * c->s, ox = x - c->camBaseX, oy = y - c->camBaseY, len = hypotf(ox, oy);
++                if (len > r) { c->camBaseX = x - ox / len * r; c->camBaseY = y - oy / len * r; }
 +            }
 +            break;
-+        case R_SWIPE: {
-+            // x0/y0 is the anchor of the next step. The first step locks the axis.
-+            float ox = x - t->x0, oy = y - t->y0, step = SWIPE_STEP * c->s;
-+            if (t->axis == 0 && fmaxf(fabsf(ox), fabsf(oy)) >= step) t->axis = fabsf(ox) > fabsf(oy) ? 1 : 2;
-+            if (t->axis == 1) while (fabsf(x - t->x0) >= step) {
-+                bool right = x > t->x0;
-+                pulse(c, right ? P5R_RIGHT : P5R_LEFT, now);
-+                t->x0 += right ? step : -step; t->moved = true; c->events |= P5R_EV_TICK;
-+            }
-+            if (t->axis == 2) while (fabsf(y - t->y0) >= step) {
-+                bool down = y > t->y0;
-+                pulse(c, down ? P5R_DOWN : P5R_UP, now);
-+                t->y0 += down ? step : -step; t->moved = true; c->events |= P5R_EV_TICK;
-+            }
-+            break;
-+        }
++        case R_SWIPE: swipe_steps(c, t, now); break;
 +        default: break;
 +    }
-+    t->x = x; t->y = y;
 +}
 +
 +void p5r_up(p5r_core* c, uintptr_t id, bool cancelled, double now) {
@@ -6304,9 +6348,16 @@ index 0000000..3d284f1
 +        }
 +    } else if (t->role == R_SWIPE) {
 +        if (tap && c->mode == P5R_TALK) { pulse(c, P5R_A, now); c->events |= P5R_EV_TICK; }
++        // A flick is over before its presses are: send the steps it earned
++        else if (!cancelled && t->stepped) {
++            float off = t->axis == 1 ? t->x - t->x0 : t->y - t->y0;
++            int flag = t->axis == 1 ? (off > 0 ? P5R_RIGHT : P5R_LEFT) : (off > 0 ? P5R_DOWN : P5R_UP);
++            for (float left = fabsf(off); left >= SWIPE_STEP * c->s; left -= SWIPE_STEP * c->s) pulse(c, flag, now);
++        }
 +    } else if (t->role == R_EXIT) {
 +        c->exitStart = 0;
 +    }
++    if (c->camTouch == id) c->camTouch = 0;
 +    t->role = R_NONE;
 +}
 +
@@ -6347,6 +6398,9 @@ index 0000000..3d284f1
 +    if (dt > 0.05) dt = 0.05;
 +    c->lastTick = now;
 +
++    for (int i = 0; i < P5R_MAX_TOUCHES; i++)
++        if (c->touches[i].role == R_SWIPE) swipe_steps(c, &c->touches[i], now);
++
 +    int f = 0;
 +    for (int i = 0; i < p5r_button_count(c->mode); i++)
 +        if (p5r_button_active(c, i, now)) f |= p5r_get_button(c->mode, i)->flags;
@@ -6371,18 +6425,23 @@ index 0000000..3d284f1
 +        }
 +    }
 +
-+    // The camera is a stick, so a swipe is paid out over time at stick speed.
-+    float pend = hypotf(c->pendX, c->pendY);
-+    if (dt > 0 && pend > 0.5f) {
-+        float maxStep = CAMERA_PX_PER_SEC * c->s * (float)dt, push = fminf(1, pend / maxStep);
-+        float m = CAMERA_MIN + (1 - CAMERA_MIN) * push, ux = c->pendX / pend, uy = c->pendY / pend;
-+        o.rx = axis(ux * m); o.ry = axis(-uy * m);
-+        c->pendX -= ux * maxStep * push; c->pendY -= uy * maxStep * push;
-+    } else if (dt > 0) {
-+        c->pendX = c->pendY = 0;
-+    } else {
-+        o.rx = c->out.rx; o.ry = c->out.ry;
++    float wantX = 0, wantY = 0;
++    const p5r_touch* cam = c->camTouch ? find(c, c->camTouch) : NULL;
++    if (cam && (cam->role == R_CAMERA || cam->moved)) {
++        float ox = cam->x - c->camBaseX, oy = cam->y - c->camBaseY, len = hypotf(ox, oy);
++        float dead = CAMERA_DEAD * c->s, r = CAMERA_RADIUS * c->s;
++        if (len > dead) {
++            float m = CAMERA_MIN + (1 - CAMERA_MIN) * powf(fminf(1, (len - dead) / (r - dead)), CAMERA_CURVE);
++            wantX = ox / len * m;
++            wantY = -oy / len * m * CAMERA_UP_DOWN;
++        }
 +    }
++    float k = (float)(1 - exp(-dt / CAMERA_SMOOTH));
++    c->camX += (wantX - c->camX) * k;
++    c->camY += (wantY - c->camY) * k;
++    if (wantX == 0 && wantY == 0 && hypotf(c->camX, c->camY) < 0.08f) c->camX = c->camY = 0;
++    o.rx = axis(c->camX);
++    o.ry = axis(c->camY);
 +
 +    if (c->exitStart > 0 && now - c->exitStart >= EXIT_HOLD) {
 +        p5r_reset(c);
@@ -6436,13 +6495,15 @@ index 0000000..3d284f1
 +ICON(back, {0,2.6f,"M-3,-9L-11,-2L-3,5M-10,-2H4Q11,-1 9,9"});
 +ICON(info, {1,0,"M-2.5,-11H2.5V-6H-2.5ZM-2.5,-3H2.5V11H-2.5Z"});
 +ICON(more, {1,0,"O-8,0,2.6O0,0,2.6O8,0,2.6"});
++ICON(up, {0,3,"M-9,5L0,-5L9,5"});
++ICON(down, {0,3,"M-9,-5L0,5L9,-5"});
 +ICON(left, {0,3,"M5,-9L-5,0L5,9"});
 +ICON(right, {0,3,"M-5,-9L5,0L-5,9"});
 +#define E_(n) {#n, I_##n, N(I_##n)}
 +static const struct { const char* name; const p5r_icon_part* p; int n; } ICONS[] = {
 +    E_(action),E_(dash),E_(eye),E_(hook),E_(map),E_(menu),E_(chat),E_(save),E_(attack),E_(persona),E_(guard),
 +    E_(item),E_(gun),E_(baton),E_(assist),E_(analyze),E_(tactics),E_(rush),E_(show),E_(auto),E_(log),E_(ok),
-+    E_(back),E_(info),E_(more),E_(left),E_(right)
++    E_(back),E_(up),E_(down),E_(info),E_(more),E_(left),E_(right)
 +};
 +int p5r_icon(const char* name, const p5r_icon_part** parts) {
 +    for (int i = 0; i < N(ICONS); i++)
@@ -6477,10 +6538,10 @@ index 0000000..3d284f1
 +}
 diff --git a/Limelight/Input/P5R/P5RCore.h b/Limelight/Input/P5R/P5RCore.h
 new file mode 100644
-index 0000000..a126425
+index 0000000..424b466
 --- /dev/null
 +++ b/Limelight/Input/P5R/P5RCore.h
-@@ -0,0 +1,102 @@
+@@ -0,0 +1,108 @@
 +//  P5RCore.h - platform independent layout, hit testing and gesture logic for
 +//  the mobile-style Persona 5 Royal touch controls. No UIKit here, so it can be
 +//  unit tested anywhere. Must be used from a single thread.
@@ -6503,8 +6564,11 @@ index 0000000..a126425
 +    P5R_LT = 0x10000, P5R_RT = 0x20000
 +};
 +
-+typedef enum { P5R_EXPLORE, P5R_BATTLE, P5R_TALK, P5R_MENU, P5R_MODE_COUNT } p5r_mode;
-+typedef enum { P5R_HOLD, P5R_LATCH, P5R_OPEN_MENU } p5r_kind;
++// The first P5R_TAB_COUNT screens have a tab. The map opens with its button.
++typedef enum { P5R_EXPLORE, P5R_BATTLE, P5R_TALK, P5R_MENU, P5R_MAP, P5R_MODE_COUNT } p5r_mode;
++enum { P5R_TAB_COUNT = 4 };
++// A GOTO button is tapped once and then the screen `target` opens
++typedef enum { P5R_HOLD, P5R_LATCH, P5R_GOTO } p5r_kind;
 +
 +typedef struct {
 +    const char* icon;
@@ -6514,6 +6578,7 @@ index 0000000..a126425
 +    int flags;
 +    p5r_kind kind;
 +    bool hot;           // The big red one
++    p5r_mode target;
 +} p5r_button;
 +
 +#define P5R_MAX_BUTTONS 12
@@ -6529,7 +6594,7 @@ index 0000000..a126425
 +typedef struct {
 +    uintptr_t id;
 +    int role, index, axis;
-+    bool moved;
++    bool moved, stepped;
 +    float x0, y0, x, y;
 +    double t0;
 +} p5r_touch;
@@ -6537,13 +6602,15 @@ index 0000000..a126425
 +typedef struct {
 +    float w, h, s;
 +    p5r_mode mode;
++    bool hidden;        // Buttons are off the screen, sticks and swipes still work
 +    p5r_touch touches[P5R_MAX_TOUCHES];
 +    double linger[P5R_MAX_BUTTONS];
 +    bool latched[P5R_MAX_BUTTONS];
 +    int pulses[P5R_MAX_PULSES], pulseCount;
 +    double pulseStart;
 +    float stickBaseX, stickBaseY;
-+    float pendX, pendY;
++    float camBaseX, camBaseY, camX, camY;
++    uintptr_t camTouch;
 +    double lastTick, lastTap, lastInput, exitStart;
 +    int events;
 +    p5r_output out;
@@ -6613,10 +6680,10 @@ index 0000000..1ecf1b5
 +NS_ASSUME_NONNULL_END
 diff --git a/Limelight/Input/P5R/P5ROverlay.m b/Limelight/Input/P5R/P5ROverlay.m
 new file mode 100644
-index 0000000..5920196
+index 0000000..83e453e
 --- /dev/null
 +++ b/Limelight/Input/P5R/P5ROverlay.m
-@@ -0,0 +1,441 @@
+@@ -0,0 +1,445 @@
 +//  P5ROverlay.m - draws the controls and feeds P5RCore's output to Moonlight. GPLv3.
 +#import "P5ROverlay.h"
 +#import "ControllerSupport.h"
@@ -6750,6 +6817,7 @@ index 0000000..5920196
 +        [self.layer addSublayer:icon];
 +    }
 +
++    if (button->label[0] == 0) return self;
 +    UILabel* label = P5RLabel(@(button->label), 11 * s, _hot ? P5RInk() : UIColor.whiteColor);
 +    UIView* tag = [[UIView alloc] initWithFrame:CGRectZero];
 +    [tag.layer addSublayer:P5RShape(P5RSlab(label.bounds.size.width + 10 * s, 14 * s),
@@ -6870,14 +6938,14 @@ index 0000000..5920196
 +#pragma mark Building
 +
 +- (void) buildBar {
-+    static NSString* const names[P5R_MODE_COUNT] = { @"EXPLORE", @"BATTLE", @"TALK", @"MENU" };
++    static NSString* const names[P5R_TAB_COUNT] = { @"EXPLORE", @"BATTLE", @"TALK", @"MENU" };
 +    CGFloat s = _core.s;
 +    [_bar removeFromSuperview];
 +    _bar = [[UIView alloc] initWithFrame:CGRectZero];
 +    [self addSubview:_bar];
 +    _tabShapes = [[NSMutableArray alloc] init];
 +    _tabLabels = [[NSMutableArray alloc] init];
-+    for (int i = 0; i < P5R_MODE_COUNT; i++) {
++    for (int i = 0; i < P5R_TAB_COUNT; i++) {
 +        float x, y;
 +        p5r_tab_center(&_core, i, &x, &y);
 +        CAShapeLayer* shape = P5RShape(P5RSlab(60 * s, 22 * s), P5RInk(), nil, 0);
@@ -6917,7 +6985,7 @@ index 0000000..5920196
 +    _stickBase = _stickThumb = nil;
 +    _stickArrow = nil;
 +
-+    if (_core.mode == P5R_EXPLORE) {
++    if (_core.mode == P5R_EXPLORE || _core.mode == P5R_MAP) {
 +        CGFloat r = P5R_STICK_RADIUS * s;
 +        _stickBase = [[UIView alloc] initWithFrame:CGRectZero];
 +        [_stickBase.layer addSublayer:P5RShape([UIBezierPath bezierPathWithArcCenter:CGPointZero radius:r startAngle:0 endAngle:2 * M_PI clockwise:YES],
@@ -6937,7 +7005,7 @@ index 0000000..5920196
 +        [_controls addSubview:_stickThumb];
 +    }
 +
-+    for (int i = 0; i < p5r_button_count(_core.mode); i++) {
++    for (int i = 0; !_core.hidden && i < p5r_button_count(_core.mode); i++) {
 +        const p5r_button* b = p5r_get_button(_core.mode, i);
 +        float x, y, d;
 +        p5r_button_frame(&_core, b, &x, &y, &d);
@@ -6949,8 +7017,11 @@ index 0000000..5920196
 +
 +    [CATransaction begin];
 +    [CATransaction setDisableActions:YES];
-+    for (int i = 0; i < P5R_MODE_COUNT; i++) {
-+        BOOL on = i == (int)_core.mode;
++    for (int i = 0; i < P5R_TAB_COUNT; i++) {
++        // The map belongs to exploring. Outlined while the buttons are hidden.
++        BOOL on = i == (int)(_core.mode == P5R_MAP ? P5R_EXPLORE : _core.mode);
++        _tabShapes[i].strokeColor = (on && _core.hidden ? UIColor.whiteColor : UIColor.clearColor).CGColor;
++        _tabShapes[i].lineWidth = 1.5 * s;
 +        _tabShapes[i].fillColor = (on ? [P5RRed() colorWithAlphaComponent:0.95] : [P5RInk() colorWithAlphaComponent:0.5]).CGColor;
 +        _tabLabels[i].alpha = on ? 1 : 0.7;
 +    }
@@ -7038,7 +7109,7 @@ index 0000000..5920196
 +        BOOL live = p5r_stick(&_core, &bx, &by, &dx, &dy);
 +        _stickBase.center = CGPointMake(bx, by);
 +        _stickThumb.center = CGPointMake(bx + dx, by + dy);
-+        _stickBase.alpha = _stickThumb.alpha = live ? 1 : 0.45;
++        _stickBase.alpha = _stickThumb.alpha = live ? 1 : (_core.hidden || _core.mode == P5R_MAP) ? 0 : 0.45;
 +        _stickArrow.hidden = !live || hypotf(dx, dy) < 8;
 +        _stickArrow.affineTransform = CGAffineTransformMakeRotation(atan2f(dy, dx));
 +    }

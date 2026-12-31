@@ -1,0 +1,1954 @@
+diff --git a/protocol/Cargo.lock b/protocol/Cargo.lock
+index 4d50a5160..b3874a3e9 100644
+--- a/protocol/Cargo.lock
++++ b/protocol/Cargo.lock
+@@ -1743,6 +1743,7 @@ dependencies = [
+  "nightjar-desktop-config",
+  "nightjar-desktop-media",
+  "nightjar-desktop-ui",
++ "nightjar-p5r",
+  "nightjar-policy",
+  "objc2-app-kit",
+  "rubylight-protocol",
+@@ -1784,6 +1785,7 @@ dependencies = [
+  "nightjar-core",
+  "nightjar-desktop-config",
+  "nightjar-desktop-usb",
++ "nightjar-p5r",
+  "nightjar-policy",
+  "objc2",
+  "objc2-app-kit",
+@@ -1812,6 +1814,7 @@ dependencies = [
+  "egui",
+  "image",
+  "nightjar-desktop-config",
++ "nightjar-p5r",
+  "nightjar-policy",
+  "qrcodegen",
+  "rubylight-native-api",
+@@ -1830,6 +1833,13 @@ dependencies = [
+  "rusb",
+ ]
+ 
++[[package]]
++name = "nightjar-p5r"
++version = "0.1.0"
++dependencies = [
++ "cc",
++]
++
+ [[package]]
+ name = "nightjar-policy"
+ version = "0.1.0"
+diff --git a/protocol/Cargo.toml b/protocol/Cargo.toml
+index 066556678..c75ec6edf 100644
+--- a/protocol/Cargo.toml
++++ b/protocol/Cargo.toml
+@@ -1,7 +1,7 @@
+ [workspace]
+-members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop", "desktop-config", "desktop-media", "desktop-ui", "desktop-usb", "policy", "traverse", "webos"]
++members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop", "desktop-config", "desktop-media", "desktop-ui", "desktop-usb", "p5r", "policy", "traverse", "webos"]
+ # The desktop client needs SDL3 and FFmpeg; plain `cargo test` here stays the engine's.
+-default-members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop-config", "desktop-ui", "policy", "traverse"]
++default-members = ["core", "wire", "native-api", "client", "ffi", "cli", "android", "desktop-config", "desktop-ui", "p5r", "policy", "traverse"]
+ exclude = ["vendor/sdl3-src", "vendor/rav1d", "vendor/egui_glow"]
+ resolver = "3"
+ 
+diff --git a/protocol/desktop-media/Cargo.toml b/protocol/desktop-media/Cargo.toml
+index ad60e37dc..6445ad63a 100644
+--- a/protocol/desktop-media/Cargo.toml
++++ b/protocol/desktop-media/Cargo.toml
+@@ -18,6 +18,7 @@ test-support = ["nightjar-desktop-config/test-support"]
+ nightjar-desktop-config = { path = "../desktop-config" }
+ nightjar-core = { path = "../client" }
+ nightjar-policy = { path = "../policy" }
++nightjar-p5r = { path = "../p5r" }
+ rubylight-native-api = { path = "../native-api" }
+ rubylight-protocol = { path = "../core" }
+ image = { version = "0.25", default-features = false, features = ["bmp", "png", "jpeg"] }
+diff --git a/protocol/desktop-media/src/stream/controls.rs b/protocol/desktop-media/src/stream/controls.rs
+index 70dad3998..0a425fc5f 100644
+--- a/protocol/desktop-media/src/stream/controls.rs
++++ b/protocol/desktop-media/src/stream/controls.rs
+@@ -900,6 +900,7 @@ impl Streaming {
+             != nightjar_policy::onscreen_pad::VirtualGamepadState::default()
+             || self.mobile.last_pad_sent;
+         self.mobile.pad_runtime.clear();
++        self.mobile.p5r.release();
+         if !had_pad {
+             return;
+         }
+diff --git a/protocol/desktop-media/src/stream/input.rs b/protocol/desktop-media/src/stream/input.rs
+index 21e64957d..c481c61d8 100644
+--- a/protocol/desktop-media/src/stream/input.rs
++++ b/protocol/desktop-media/src/stream/input.rs
+@@ -818,6 +818,17 @@ impl Streaming {
+                             self.release_virtual_pad(pads);
+                         }
+                         self.mobile.osc_was_active = osc_active;
++                        if osc_active
++                            && self.p5r_finger(
++                                kind,
++                                f.fingerID.0,
++                                (px, py),
++                                (logical_w, logical_h),
++                                pads,
++                            )
++                        {
++                            return;
++                        }
+                         if osc_active {
+                             // The pane below iPhone Duo's fold is wider than tall: the landscape layout's.
+                             let pane = self.mobile.controls_pane;
+diff --git a/protocol/desktop-media/src/stream/lifecycle.rs b/protocol/desktop-media/src/stream/lifecycle.rs
+index 2d1052b11..9fb6ac343 100644
+--- a/protocol/desktop-media/src/stream/lifecycle.rs
++++ b/protocol/desktop-media/src/stream/lifecycle.rs
+@@ -884,6 +884,7 @@ impl Streaming {
+             self.facts.width.clamp(1, i32::from(i16::MAX)) as i16,
+             self.facts.height.clamp(1, i32::from(i16::MAX)) as i16,
+         );
++        self.p5r_tick(now_ms, pads);
+         let physical_pad_has_gyro = pads.has_gyro();
+         let onscreen_motion = crate::gamepad::device_motion(&self.settings)
+             && !physical_pad_has_gyro
+diff --git a/protocol/desktop-media/src/stream/mobile_runtime.rs b/protocol/desktop-media/src/stream/mobile_runtime.rs
+index 9acbd8f81..fc9425a8e 100644
+--- a/protocol/desktop-media/src/stream/mobile_runtime.rs
++++ b/protocol/desktop-media/src/stream/mobile_runtime.rs
+@@ -182,6 +182,9 @@ pub struct MobileRuntime {
+     /// What a slow finger moved the pointer by less than a whole step: it goes with the next move.
+     touch_move_rest: (f32, f32),
+     pub pad_runtime: OnScreenPadRuntime,
++    /// The Persona 5 Royal controls, and whether the player chose them (None: by the game's title).
++    pub p5r: nightjar_p5r::Pad,
++    pub p5r_chosen: Option<bool>,
+     #[cfg(target_os = "ios")]
+     pub awaiting_picture: bool,
+     #[cfg(target_os = "ios")]
+@@ -262,6 +265,8 @@ impl MobileRuntime {
+             touch_sm: TouchStateMachine::new(),
+             touch_move_rest: (0.0, 0.0),
+             pad_runtime: OnScreenPadRuntime::new(),
++            p5r: nightjar_p5r::Pad::new(),
++            p5r_chosen: None,
+             #[cfg(target_os = "ios")]
+             awaiting_picture: false,
+             #[cfg(target_os = "ios")]
+@@ -595,6 +600,7 @@ impl MobileRuntime {
+         let flush_pad =
+             self.pad_runtime.state != VirtualGamepadState::default() || self.last_pad_sent;
+         self.pad_runtime.clear();
++        self.p5r.release();
+         self.touch_sm.reset_contacts(out);
+         self.outside_picture.clear();
+         self.touch_move_rest = (0.0, 0.0);
+diff --git a/protocol/desktop-media/src/stream/mod.rs b/protocol/desktop-media/src/stream/mod.rs
+index b7cbba83e..8dcdabf1c 100644
+--- a/protocol/desktop-media/src/stream/mod.rs
++++ b/protocol/desktop-media/src/stream/mod.rs
+@@ -25,6 +25,7 @@ mod mic_dsp;
+ mod microphone;
+ mod mouse_mode;
+ pub mod overlay;
++mod p5r;
+ pub mod packed444;
+ pub mod pipeline;
+ mod playout;
+diff --git a/protocol/desktop-media/src/stream/p5r.rs b/protocol/desktop-media/src/stream/p5r.rs
+new file mode 100644
+index 000000000..042fc7e29
+--- /dev/null
++++ b/protocol/desktop-media/src/stream/p5r.rs
+@@ -0,0 +1,107 @@
++//! The Persona 5 Royal touch controls (`nightjar_p5r`) in a stream: fingers in, the on-screen
++//! gamepad's state out. They take the place of the ordinary on-screen gamepad while that is shown.
++
++use nightjar_p5r::Asked;
++use nightjar_policy::onscreen_pad::VirtualGamepadState;
++use nightjar_policy::touch_modes::FingerTapAction;
++use sdl3_sys::everything::*;
++
++use super::Streaming;
++use super::mobile_runtime::MobileRuntime;
++use crate::gamepad::Gamepads;
++
++impl Streaming {
++    /// Whether the on-screen controls are the ones for Persona 5 Royal, in a window of this shape.
++    /// They are made for a phone held sideways.
++    pub fn p5r_on(&self, portrait: bool) -> bool {
++        !portrait
++            && !self.settings.osc_only_l3_r3
++            && self
++                .mobile
++                .p5r_chosen
++                .unwrap_or_else(|| nightjar_p5r::is_game(&self.facts.app_name))
++    }
++
++    /// Whether the player can change between the two kinds of controls in this stream.
++    pub fn p5r_offered(&self, portrait: bool) -> bool {
++        !portrait
++            && !self.settings.osc_only_l3_r3
++            && nightjar_p5r::offered_for(&self.facts.app_name)
++    }
++
++    /// A finger while the on-screen controls are shown. True when it is not the ordinary gamepad's.
++    pub(super) fn p5r_finger(
++        &mut self,
++        kind: SDL_EventType,
++        finger: u64,
++        (x, y): (f32, f32),
++        (w, h): (f32, f32),
++        pads: &Gamepads,
++    ) -> bool {
++        let portrait = h > w;
++        let on = self.p5r_on(portrait);
++        if !on && !self.p5r_offered(portrait) {
++            return false;
++        }
++        self.mobile.p5r.set_size(w, h);
++        let now = self.started.elapsed().as_millis() as f64 / 1000.0;
++        let pad = &mut self.mobile.p5r;
++        let asked = match kind {
++            SDL_EVENT_FINGER_DOWN if on || pad.on_switch(x, y) => pad.down(finger, x, y, now),
++            _ if !on => return false,
++            SDL_EVENT_FINGER_MOTION => pad.motion(finger, x, y, now),
++            _ => pad.up(finger, kind == SDL_EVENT_FINGER_CANCELED, now),
++        };
++        if asked.switch {
++            self.release_virtual_pad(pads);
++            self.mobile.p5r_chosen = Some(!on);
++        }
++        self.p5r_answer(asked);
++        if on && !asked.switch {
++            self.p5r_tick((now * 1000.0) as u64, pads);
++        }
++        self.needs_redraw = true;
++        true
++    }
++
++    fn p5r_answer(&mut self, asked: Asked) {
++        if self.settings.osc_haptics && (asked.press_haptic || asked.tick_haptic) {
++            crate::ios_bridge::tap_haptic(if asked.press_haptic { 0 } else { 2 });
++        }
++        if asked.control_center {
++            self.mobile
++                .pending_gestures
++                .push(FingerTapAction::ControlCenter);
++        }
++    }
++
++    /// Taps, swipes and the camera go on between the fingers' events.
++    pub(super) fn p5r_tick(&mut self, now_ms: u64, pads: &Gamepads) {
++        // The window's shape is the pad's own: it follows every finger and every frame drawn.
++        if !self.mobile.osc_was_active || !self.p5r_on(false) {
++            return;
++        }
++        let looked = self.mobile.p5r.look();
++        let asked = self.mobile.p5r.tick(now_ms as f64 / 1000.0);
++        self.p5r_answer(asked);
++        let state = self.mobile.p5r.state();
++        let state = VirtualGamepadState {
++            buttons: state.buttons,
++            left_trigger: state.triggers.0,
++            right_trigger: state.triggers.1,
++            left_stick_x: state.left.0,
++            left_stick_y: state.left.1,
++            right_stick_x: state.right.0,
++            right_stick_y: state.right.1,
++        };
++        if state != self.mobile.pad_runtime.state {
++            self.mobile.pad_runtime.state = state;
++            let mask = pads.active_mask();
++            let physical = MobileRuntime::physical_slot0_report(pads, &self.settings);
++            let mobile = &mut self.mobile;
++            self.session
++                .input(|q| mobile.flush_virtual_pad(mask, physical, q));
++        }
++        self.needs_redraw |= looked != self.mobile.p5r.look();
++    }
++}
+diff --git a/protocol/desktop-ui/Cargo.toml b/protocol/desktop-ui/Cargo.toml
+index 3ab00978e..69a3b3f54 100644
+--- a/protocol/desktop-ui/Cargo.toml
++++ b/protocol/desktop-ui/Cargo.toml
+@@ -18,6 +18,7 @@ test-support = ["nightjar-desktop-config/test-support", "image/bmp", "image/png"
+ [dependencies]
+ nightjar-desktop-config = { path = "../desktop-config" }
+ nightjar-policy = { path = "../policy" }
++nightjar-p5r = { path = "../p5r" }
+ rubylight-native-api = { path = "../native-api" }
+ rubylight-protocol = { path = "../core" }
+ egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+diff --git a/protocol/desktop-ui/src/ui.rs b/protocol/desktop-ui/src/ui.rs
+index db86368dc..847712901 100644
+--- a/protocol/desktop-ui/src/ui.rs
++++ b/protocol/desktop-ui/src/ui.rs
+@@ -43,6 +43,7 @@ pub mod macro_editor;
+ mod navigation;
+ pub mod numpad;
+ pub mod onscreen_pad;
++pub mod p5r_pad;
+ mod pages;
+ pub mod party_audio;
+ pub mod pc_keyboard;
+diff --git a/protocol/desktop-ui/src/ui/p5r_pad.rs b/protocol/desktop-ui/src/ui/p5r_pad.rs
+new file mode 100644
+index 000000000..0b63fd072
+--- /dev/null
++++ b/protocol/desktop-ui/src/ui/p5r_pad.rs
+@@ -0,0 +1,341 @@
++//! Draws the Persona 5 Royal touch controls (`nightjar_p5r`) over the stream.
++
++use egui::{
++    Align2, Color32, ColorImage, Context, FontId, Id, Order, Painter, Pos2, Rect, Shape, Stroke,
++    TextureHandle, TextureOptions, Vec2, pos2, vec2,
++};
++use nightjar_p5r::{IconPart, Pad, TABS};
++
++use crate::theme::semibold;
++
++const RED: Color32 = Color32::from_rgb(227, 0, 15);
++const RED_LIT: Color32 = Color32::from_rgb(255, 64, 64);
++const INK: Color32 = Color32::from_rgb(11, 11, 11);
++/// Pixels along the side of an icon's picture, and the points of its box.
++const ICON_PX: usize = 96;
++const ICON_BOX: f32 = 32.0;
++
++fn see(color: Color32, alpha: f32) -> Color32 {
++    color.gamma_multiply(alpha.clamp(0.0, 1.0))
++}
++
++/// The distance from `p` to the line from `a` to `b`.
++fn away((px, py): (f32, f32), (ax, ay): (f32, f32), (bx, by): (f32, f32)) -> f32 {
++    let (dx, dy) = (bx - ax, by - ay);
++    let length = dx * dx + dy * dy;
++    let t = if length > 0.0 {
++        (((px - ax) * dx + (py - ay) * dy) / length).clamp(0.0, 1.0)
++    } else {
++        0.0
++    };
++    (px - ax - t * dx).hypot(py - ay - t * dy)
++}
++
++fn covered(parts: &[IconPart], p: (f32, f32)) -> bool {
++    parts.iter().any(|part| {
++        if !part.fill {
++            return part
++                .lines
++                .iter()
++                .any(|line| line.windows(2).any(|w| away(p, w[0], w[1]) <= part.width / 2.0));
++        }
++        // Even-odd, so the eyes of the mask stay open.
++        let crossings: usize = part
++            .lines
++            .iter()
++            .map(|line| {
++                (0..line.len())
++                    .filter(|&i| {
++                        let (a, b) = (line[i], line[(i + 1) % line.len()]);
++                        (a.1 > p.1) != (b.1 > p.1)
++                            && p.0 < (b.0 - a.0) * (p.1 - a.1) / (b.1 - a.1) + a.0
++                    })
++                    .count()
++            })
++            .sum();
++        crossings % 2 == 1
++    })
++}
++
++fn icon_image(name: &str) -> ColorImage {
++    const SUB: usize = 3;
++    let parts = nightjar_p5r::icon(name);
++    let step = ICON_BOX / (ICON_PX * SUB) as f32;
++    let at = |i: usize| (i as f32 + 0.5) * step - ICON_BOX / 2.0;
++    let mut alpha = Vec::with_capacity(ICON_PX * ICON_PX);
++    for y in 0..ICON_PX {
++        for x in 0..ICON_PX {
++            let hits = (0..SUB * SUB)
++                .filter(|i| covered(&parts, (at(x * SUB + i % SUB), at(y * SUB + i / SUB))))
++                .count();
++            alpha.push((hits * 255 / (SUB * SUB)) as u8);
++        }
++    }
++    ColorImage::new(
++        [ICON_PX, ICON_PX],
++        alpha.into_iter().map(Color32::from_white_alpha).collect(),
++    )
++}
++
++/// The icon's picture, made the first time it is drawn.
++fn icon(ctx: &Context, name: &'static str) -> TextureHandle {
++    let id = Id::unique(("p5r-icon", name));
++    if let Some(texture) = ctx.data(|d| d.get_temp::<TextureHandle>(id)) {
++        return texture;
++    }
++    let texture = ctx.load_texture(
++        format!("p5r-{name}"),
++        icon_image(name),
++        TextureOptions::LINEAR,
++    );
++    ctx.data_mut(|d| d.insert_temp(id, texture.clone()));
++    texture
++}
++
++fn paint_icon(painter: &Painter, name: &'static str, center: Pos2, size: f32, alpha: f32) {
++    let texture = icon(painter.ctx(), name);
++    painter.image(
++        texture.id(),
++        Rect::from_center_size(center, Vec2::splat(size)),
++        Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
++        see(Color32::WHITE, alpha),
++    );
++}
++
++fn shard(seed: i32, center: Pos2, radius: f32) -> Vec<Pos2> {
++    nightjar_p5r::shard(seed, 0.1)
++        .map(|(x, y)| center + vec2(x, y) * radius)
++        .to_vec()
++}
++
++/// A slanted bar with a word on it.
++#[allow(clippy::too_many_arguments)]
++fn slab(
++    painter: &Painter,
++    center: Pos2,
++    size: Vec2,
++    s: f32,
++    fill: Color32,
++    rim: Stroke,
++    word: &str,
++    font: FontId,
++    ink: Color32,
++) {
++    let (w, h, slant) = (size.x / 2.0, size.y / 2.0, 3.0 * s);
++    painter.add(Shape::convex_polygon(
++        vec![
++            center + vec2(-w + slant, -h),
++            center + vec2(w + slant, -h - 0.5 * s),
++            center + vec2(w - slant, h),
++            center + vec2(-w - slant, h + 0.5 * s),
++        ],
++        fill,
++        rim,
++    ));
++    painter.text(center, Align2::CENTER_CENTER, word, font, ink);
++}
++
++fn tab(painter: &Painter, center: Pos2, width: f32, s: f32, word: &str, lit: bool, rim: bool, alpha: f32) {
++    slab(
++        painter,
++        center,
++        vec2(width, 22.0) * s,
++        s,
++        if lit {
++            see(RED, 0.95 * alpha)
++        } else {
++            see(INK, 0.5 * alpha)
++        },
++        if rim {
++            Stroke::new(1.5 * s, see(Color32::WHITE, alpha))
++        } else {
++            Stroke::NONE
++        },
++        word,
++        semibold(11.0 * s),
++        see(Color32::WHITE, if lit { alpha } else { 0.75 * alpha }),
++    );
++}
++
++fn over_the_stream(ctx: &Context, name: &'static str, draw: impl FnOnce(&Painter)) {
++    egui::Area::new(Id::unique(name))
++        .order(Order::Middle)
++        .interactable(false)
++        .fade_in(false)
++        .fixed_pos(Pos2::ZERO)
++        .show(ctx, |ui| draw(ui.painter()));
++}
++
++/// The way from the ordinary on-screen gamepad to these controls.
++pub fn draw_switch(ctx: &Context, pad: &mut Pad, opacity_pct: u32) {
++    let screen = ctx.content_rect();
++    pad.set_size(screen.width(), screen.height());
++    over_the_stream(ctx, "nightjar-p5r-switch", |painter| {
++        let (x, y) = pad.switch_center();
++        let alpha = (opacity_pct as f32 / 65.0).clamp(0.3, 1.0);
++        tab(painter, pos2(x, y), 40.0, pad.scale(), "P5R", false, false, alpha);
++    });
++}
++
++pub fn draw(ctx: &Context, pad: &mut Pad, opacity_pct: u32) {
++    let screen = ctx.content_rect();
++    pad.set_size(screen.width(), screen.height());
++    let s = pad.scale();
++    // "On-screen controls opacity" at its usual 65% is how these were designed.
++    let base = (opacity_pct as f32 / 65.0).clamp(0.3, 1.0);
++    let fade = ctx.animate_bool_with_time(Id::unique("p5r-idle"), pad.idle(), 0.5);
++    let alpha = base * (1.0 - 0.65 * fade);
++    over_the_stream(ctx, "nightjar-p5r-pad", |painter| {
++        if let Some(stick) = pad.stick() {
++            let seen = if stick.live { alpha } else { 0.45 * alpha };
++            let base = pos2(stick.base.0, stick.base.1);
++            let offset = vec2(stick.offset.0, stick.offset.1);
++            painter.circle(
++                base,
++                stick.radius,
++                see(Color32::BLACK, 0.28 * seen),
++                Stroke::new(1.5 * s, see(Color32::WHITE, 0.55 * seen)),
++            );
++            if stick.live && offset.length() > 8.0 * s {
++                let (out, side) = (offset.normalized(), offset.normalized().rot90());
++                painter.add(Shape::convex_polygon(
++                    vec![
++                        base + out * (stick.radius + 20.0 * s),
++                        base + out * (stick.radius + 5.0 * s) + side * 11.0 * s,
++                        base + out * (stick.radius + 5.0 * s) - side * 11.0 * s,
++                    ],
++                    see(RED, seen),
++                    Stroke::NONE,
++                ));
++            }
++            painter.add(Shape::convex_polygon(
++                shard(8, base + offset, 27.0 * s),
++                see(Color32::WHITE, 0.9 * seen),
++                Stroke::NONE,
++            ));
++            painter.add(Shape::convex_polygon(
++                shard(3, base + offset, 11.0 * s),
++                see(INK, seen),
++                Stroke::NONE,
++            ));
++        }
++
++        for button in pad.buttons() {
++            let id = Id::unique(("p5r-press", button.icon, button.center.0 as i32));
++            let press = ctx.animate_bool_with_time(id, button.active, 0.09);
++            let center = pos2(button.center.0, button.center.1);
++            let radius = button.diameter / 2.0 * (1.0 - 0.12 * press);
++            painter.add(Shape::convex_polygon(
++                shard(button.seed, center + vec2(2.0, 3.0) * s, radius),
++                see(Color32::BLACK, 0.35 * alpha),
++                Stroke::NONE,
++            ));
++            let glow = if button.hot { 1.0 } else { press };
++            if glow > 0.0 {
++                painter.add(Shape::convex_polygon(
++                    shard(button.seed, center, radius * 1.12),
++                    see(RED, 0.3 * glow * alpha),
++                    Stroke::NONE,
++                ));
++            }
++            let (rest, held) = if button.hot {
++                (see(RED, 0.92 * alpha), see(RED_LIT, alpha))
++            } else {
++                (see(INK, 0.58 * alpha), see(RED, alpha))
++            };
++            painter.add(Shape::convex_polygon(
++                shard(button.seed, center, radius),
++                rest.lerp_to_gamma(held, press),
++                Stroke::new(1.4 * s, see(Color32::WHITE, 0.75 * alpha)),
++            ));
++            if button.hot {
++                painter.add(Shape::closed_line(
++                    shard(button.seed, center, radius * 0.89),
++                    Stroke::new(1.6 * s, see(Color32::WHITE, alpha)),
++                ));
++            }
++            let size = radius * 2.0 / 46.0 * ICON_BOX * if button.hot { 0.92 } else { 1.0 };
++            paint_icon(painter, button.icon, center, size, alpha);
++            if !button.label.is_empty() {
++                let font = semibold(10.0 * s);
++                let ink = if button.hot { INK } else { Color32::WHITE };
++                let wide = painter
++                    .layout_no_wrap(button.label.to_owned(), font.clone(), ink)
++                    .size()
++                    .x;
++                slab(
++                    painter,
++                    center + vec2(0.0, button.diameter / 2.0 + 4.0 * s),
++                    vec2(wide + 10.0 * s, 14.0 * s),
++                    s,
++                    if button.hot {
++                        see(Color32::WHITE, alpha)
++                    } else {
++                        see(INK, 0.8 * alpha)
++                    },
++                    Stroke::NONE,
++                    button.label,
++                    font,
++                    see(ink, alpha),
++                );
++            }
++        }
++
++        for (i, word) in TABS.iter().enumerate() {
++            let (x, y) = pad.tab_center(i);
++            let lit = i == pad.open_tab();
++            tab(painter, pos2(x, y), 60.0, s, word, lit, lit && pad.hidden(), alpha);
++        }
++        let (x, y) = pad.switch_center();
++        tab(painter, pos2(x, y), 40.0, s, "PAD", false, false, alpha);
++        let (x, y) = pad.menu_center();
++        painter.circle_filled(pos2(x, y), 11.0 * s, see(INK, 0.5 * alpha));
++        paint_icon(painter, "more", pos2(x, y), 18.0 * s, 0.85 * alpha);
++    });
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    /// Every screen draws, also with something held, on a phone, a small phone and a tablet.
++    #[test]
++    fn every_screen_draws() {
++        for (w, h) in [(874.0, 402.0), (568.0, 320.0), (1180.0, 820.0)] {
++            let ctx = Context::default();
++            crate::theme::apply(&ctx);
++            let mut pad = Pad::new();
++            pad.set_size(w, h);
++            for i in 0..TABS.len() {
++                let (x, y) = pad.tab_center(i);
++                if i != pad.open_tab() {
++                    pad.down(9, x, y, i as f64 + 1.0);
++                }
++                pad.down(1, w * 0.2, h * 0.6, i as f64 + 1.1);
++                pad.motion(1, w * 0.25, h * 0.55, i as f64 + 1.2);
++                let input = egui::RawInput {
++                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(w, h))),
++                    ..Default::default()
++                };
++                let mut out = ctx.run_ui(input, |ui| draw(ui.ctx(), &mut pad, 65));
++                assert!(out.shapes.len() > 5);
++                out.textures_delta.clear();
++            }
++        }
++    }
++
++    #[test]
++    fn icons_are_pictures_with_room_around_them() {
++        for name in ["action", "persona", "gun", "more", "up"] {
++            let image = icon_image(name);
++            let inked = image.pixels.iter().filter(|p| p.a() > 128).count();
++            assert!(inked > 150 && inked < ICON_PX * ICON_PX / 2, "{name}: {inked}");
++            for i in 0..ICON_PX {
++                assert_eq!(image.pixels[i].a(), 0, "{name} is cut off at the top");
++            }
++        }
++        // The mask's eyes are open.
++        let mask = nightjar_p5r::icon("persona");
++        assert!(covered(&mask, (0.0, -4.0)) && !covered(&mask, (-5.5, -1.0)));
++    }
++}
+diff --git a/protocol/desktop-ui/src/ui/stream_hud/shots.rs b/protocol/desktop-ui/src/ui/stream_hud/shots.rs
+index 55ebbc908..15f98f923 100644
+--- a/protocol/desktop-ui/src/ui/stream_hud/shots.rs
++++ b/protocol/desktop-ui/src/ui/stream_hud/shots.rs
+@@ -513,3 +513,29 @@ fn editor_overlay_screenshots() {
+         );
+     }
+ }
++
++#[test]
++#[ignore = "writes PNGs; set NIGHTJAR_SHOTS"]
++fn p5r_screenshots() {
++    let (name, look, video) = CASES[0];
++    for tab in 0..5 {
++        let mut pad = nightjar_p5r::Pad::new();
++        if tab == 4 {
++            let map = pad.buttons().find(|b| b.icon == "map").unwrap().center;
++            pad.down(9, map.0, map.1, 1.0);
++        } else if tab > 0 {
++            let (x, y) = pad.tab_center(tab);
++            pad.down(9, x, y, 1.0);
++        } else {
++            pad.down(1, 120.0, 290.0, 1.0);
++            pad.motion(1, 155.0, 255.0, 1.1);
++        }
++        shoot(
++            &format!("p5r-{tab}-{name}"),
++            vec2(874.0, 402.0),
++            look,
++            video,
++            |ctx| crate::ui::p5r_pad::draw(ctx, &mut pad, 65),
++        );
++    }
++}
+diff --git a/protocol/desktop/Cargo.toml b/protocol/desktop/Cargo.toml
+index 3057470f2..bcea5d53e 100644
+--- a/protocol/desktop/Cargo.toml
++++ b/protocol/desktop/Cargo.toml
+@@ -24,6 +24,7 @@ nightjar-desktop-ui = { path = "../desktop-ui" }
+ nightjar-desktop-media = { path = "../desktop-media" }
+ nightjar-core = { path = "../client" }
+ nightjar-policy = { path = "../policy" }
++nightjar-p5r = { path = "../p5r" }
+ rubylight-protocol = { path = "../core" }
+ rubylight-traverse = { path = "../traverse" }
+ egui = { version = "0.37", default-features = false, features = ["default_fonts"] }
+diff --git a/protocol/desktop/src/app/overlay.rs b/protocol/desktop/src/app/overlay.rs
+index be7c61006..fb8821507 100644
+--- a/protocol/desktop/src/app/overlay.rs
++++ b/protocol/desktop/src/app/overlay.rs
+@@ -2285,7 +2285,12 @@ pub(crate) fn draw_overlay(
+                     }
+                     ui::onscreen_pad::EditorAction::None => {}
+                 }
++            } else if s.p5r_on(screen.height() > screen.width()) {
++                ui::p5r_pad::draw(&ctx, &mut s.mobile.p5r, s.settings.osc_opacity);
+             } else {
++                if s.p5r_offered(screen.height() > screen.width()) {
++                    ui::p5r_pad::draw_switch(&ctx, &mut s.mobile.p5r, s.settings.osc_opacity);
++                }
+                 let layout = s.mobile.active_layout(portrait);
+                 if let Some(pane) = pane {
+                     if below {
+@@ -2536,6 +2541,10 @@ fn overlay_digest(
+         st.right_stick_x.hash(&mut hasher);
+         st.right_stick_y.hash(&mut hasher);
+         s.settings.osc_opacity.hash(&mut hasher);
++        s.mobile.p5r_chosen.hash(&mut hasher);
++        if s.p5r_on(false) {
++            s.mobile.p5r.look().hash(&mut hasher);
++        }
+         s.settings.osc_scale.hash(&mut hasher);
+         s.settings.osc_only_l3_r3.hash(&mut hasher);
+     }
+diff --git a/protocol/p5r/Cargo.toml b/protocol/p5r/Cargo.toml
+new file mode 100644
+index 000000000..4a337f767
+--- /dev/null
++++ b/protocol/p5r/Cargo.toml
+@@ -0,0 +1,14 @@
++[package]
++name = "nightjar-p5r"
++description = "Mobile-style touch controls for Persona 5 Royal, shared with P5R Stream"
++version.workspace = true
++edition.workspace = true
++license.workspace = true
++rust-version.workspace = true
++publish = false
++
++[build-dependencies]
++cc = "1"
++
++[lints]
++workspace = true
+diff --git a/protocol/p5r/build.rs b/protocol/p5r/build.rs
+new file mode 100644
+index 000000000..aa10fdc6f
+--- /dev/null
++++ b/protocol/p5r/build.rs
+@@ -0,0 +1,8 @@
++fn main() {
++    println!("cargo:rerun-if-changed=src");
++    cc::Build::new()
++        .files(["src/P5RCore.c", "src/shim.c"])
++        .std("gnu11")
++        .flag_if_supported("-Wno-missing-field-initializers")
++        .compile("p5rcore");
++}
+diff --git a/protocol/p5r/src/P5RCore.c b/protocol/p5r/src/P5RCore.c
+new file mode 100644
+index 000000000..4e7e9c990
+--- /dev/null
++++ b/protocol/p5r/src/P5RCore.c
+@@ -0,0 +1,504 @@
++//  P5RCore.c - see P5RCore.h. GPLv3.
++#include "P5RCore.h"
++#include <math.h>
++#include <stdlib.h>
++#include <string.h>
++
++// ---- Tuning: change these to taste --------------------------------------
++static const float  CAMERA_RADIUS = 62.0f;      // finger travel for the fastest turn (higher = slower, finer camera)
++static const float  CAMERA_DEAD = 5.0f;
++static const float  CAMERA_MIN = 0.20f;         // jumps over the game's stick dead zone
++static const float  CAMERA_CURVE = 1.6f;        // above 1: small movements turn more gently
++static const float  CAMERA_UP_DOWN = 0.70f;     // up and down turn slower than left and right
++static const double CAMERA_SMOOTH = 0.035;      // seconds to follow a sudden movement
++static const float  STICK_DEAD = 0.10f;
++static const float  STICK_SPLIT = 0.42f;        // left part of the screen that is the movement stick
++static const float  FIRST_STEP = 24.0f;         // finger travel to the first menu step
++static const float  SWIPE_STEP = 40.0f;         // and to each one after it
++static const float  TAP_SLOP = 12.0f;
++static const double MIN_PRESS = 0.07;           // quick taps are held this long so the game sees them
++static const double PULSE_ON = 0.07, PULSE_OFF = 0.06;
++static const double DOUBLE_TAP = 0.30, LATCH_HOLD = 0.35, EXIT_HOLD = 0.8;
++
++enum { R_NONE, R_BUTTON, R_STICK, R_CAMERA, R_SWIPE, R_TAB, R_EXIT };
++
++// Where the game draws on a 16:9 picture: calendar top left, goals top right, minimap on the
++// right between x 640-770 and y 165-290, party in the bottom right corner. Keep those free.
++static const p5r_button EXPLORE[] = {
++    {"action","ACTION",    812,316,78, 4, P5R_A,     P5R_HOLD, true, 0},
++    {"dash",  "DASH",      598,342,64,11, P5R_RT,    P5R_LATCH,false,0},
++    {"eye",   "THIRD EYE", 588,254,56,23, P5R_LT,    P5R_HOLD, false,0},
++    {"hook",  "HOOK",      816,104,52,37, P5R_LB,    P5R_HOLD, false,0},
++    {"chat",  "CHAT",      350, 64,40,14, P5R_X,     P5R_HOLD, false,0},
++    {"map",   "MAP",       408, 64,40, 9, P5R_RB,    P5R_GOTO, false,P5R_MAP},
++    {"menu",  "MENU",      466, 64,40, 5, P5R_Y,     P5R_GOTO, false,P5R_MENU},
++    {"save",  "SAVE",      524, 64,40,17, P5R_START, P5R_HOLD, false,0},
++};
++static const p5r_button BATTLE[] = {
++    {"attack", "ATTACK / OK", 756,300,88, 4, P5R_A,    P5R_HOLD,true,0},
++    {"persona","PERSONA",     650,330,66,11, P5R_Y,    P5R_HOLD,false,0},
++    {"item",   "ITEM",        660,232,58,23, P5R_X,    P5R_HOLD,false,0},
++    {"guard",  "GUARD / BACK",750,188,56,37, P5R_B,    P5R_HOLD,false,0},
++    {"gun",    "GUN / UP",    112,312,70,29, P5R_UP,   P5R_HOLD,false,0},
++    {"down",   "NEXT / DOWN", 196,250,52,12, P5R_DOWN, P5R_HOLD,false,0},
++    {"baton",  "BATON",       206,334,56,31, P5R_RT,   P5R_HOLD,false,0},
++    {"assist", "ASSIST",      100,212,54,41, P5R_RB,   P5R_HOLD,false,0},
++    {"analyze","ANALYZE",      90, 46,44, 5, P5R_LB,   P5R_HOLD,false,0},
++    {"tactics","TACTICS",     156, 46,44, 9, P5R_LT,   P5R_HOLD,false,0},
++    {"rush",   "RUSH",        790, 46,44,14, P5R_START,P5R_HOLD,false,0},
++    {"show",   "SHOWTIME",    722, 46,44,17, P5R_VIEW, P5R_HOLD,false,0},
++};
++static const p5r_button TALK[] = {
++    {"rush","SKIP",790, 46,46, 5, P5R_START,P5R_HOLD,false,0},
++    {"auto","AUTO",726, 46,46, 9, P5R_X,    P5R_HOLD,false,0},
++    {"log", "LOG",  88, 46,46,14, P5R_L3,   P5R_HOLD,false,0},
++    {"up",  "",    816,190,46,20, P5R_UP,   P5R_HOLD,false,0},
++    {"down","",    816,252,46,21, P5R_DOWN, P5R_HOLD,false,0},
++};
++static const p5r_button MENU[] = {
++    {"ok",   "OK",     756,300,88, 4, P5R_A,    P5R_HOLD,true,0},
++    {"back", "BACK",   652,332,62,11, P5R_B,    P5R_HOLD,false,0},
++    {"info", "DETAILS",676,232,54,23, P5R_X,    P5R_HOLD,false,0},
++    {"more", "MORE",   754,188,50,37, P5R_Y,    P5R_HOLD,false,0},
++    {"left", "PAGE",    90, 46,46, 5, P5R_LB,   P5R_HOLD,false,0},
++    {"right","PAGE",   790, 46,46, 9, P5R_RB,   P5R_HOLD,false,0},
++    {"up",   "",       116,216,50,20, P5R_UP,   P5R_HOLD,false,0},
++    {"down", "",       116,324,50,21, P5R_DOWN, P5R_HOLD,false,0},
++    {"left", "",        62,270,50,22, P5R_LEFT, P5R_HOLD,false,0},
++    {"right","",       170,270,50,24, P5R_RIGHT,P5R_HOLD,false,0},
++};
++// The full map fills the left two thirds of the screen
++static const p5r_button MAPS[] = {
++    {"back", "CLOSE", 800,318,74, 4, P5R_B,  P5R_GOTO,true, P5R_EXPLORE},
++    {"ok",   "OK",    712,346,52,11, P5R_A,  P5R_HOLD,false,0},
++    {"left", "PREV",  716,254,48, 5, P5R_LB, P5R_HOLD,false,0},
++    {"right","NEXT",  800,218,48, 9, P5R_RB, P5R_HOLD,false,0},
++};
++#define N(a) ((int)(sizeof(a) / sizeof((a)[0])))
++
++int p5r_button_count(p5r_mode m) {
++    switch (m) {
++        case P5R_EXPLORE: return N(EXPLORE);
++        case P5R_BATTLE:  return N(BATTLE);
++        case P5R_TALK:    return N(TALK);
++        case P5R_MENU:    return N(MENU);
++        case P5R_MAP:     return N(MAPS);
++        default:          return 0;
++    }
++}
++const p5r_button* p5r_get_button(p5r_mode m, int i) {
++    if (i < 0 || i >= p5r_button_count(m)) return NULL;
++    switch (m) {
++        case P5R_EXPLORE: return &EXPLORE[i];
++        case P5R_BATTLE:  return &BATTLE[i];
++        case P5R_TALK:    return &TALK[i];
++        case P5R_MENU:    return &MENU[i];
++        default:          return &MAPS[i];
++    }
++}
++
++// ---- Layout ---------------------------------------------------------------
++// Buttons keep their distance to the nearest left/right and top/bottom edge.
++void p5r_button_frame(const p5r_core* c, const p5r_button* b, float* x, float* y, float* d) {
++    if (b->y <= 120 && b->x > 300 && b->x < 574) *x = c->w / 2 + (b->x - 437) * c->s;   // below the tabs
++    else *x = b->x > 437 ? c->w - (874 - b->x) * c->s : b->x * c->s;
++    *y = b->y > 120 ? c->h - (402 - b->y) * c->s : b->y * c->s;
++    *d = b->d * c->s;
++}
++void p5r_tab_center(const p5r_core* c, int i, float* x, float* y) {
++    *x = c->w / 2 + (-96 + 64 * i) * c->s;
++    *y = 20 * c->s;
++}
++void p5r_exit_center(const p5r_core* c, float* x, float* y) {
++    *x = c->w / 2 + 158 * c->s;
++    *y = 20 * c->s;
++}
++void p5r_resize(p5r_core* c, float w, float h) {
++    c->w = w; c->h = h;
++    c->s = fminf(1.15f, fminf(h / 402, w / 780));
++    if (!(c->s > 0.1f)) c->s = 0.1f;
++    p5r_reset(c);
++}
++void p5r_init(p5r_core* c, float w, float h) {
++    memset(c, 0, sizeof(*c));
++    p5r_resize(c, w, h);
++}
++void p5r_reset(p5r_core* c) {
++    memset(c->touches, 0, sizeof(c->touches));
++    memset(c->linger, 0, sizeof(c->linger));
++    memset(c->latched, 0, sizeof(c->latched));
++    c->pulseCount = 0;
++    c->camTouch = 0;
++    c->camX = c->camY = 0;
++    c->exitStart = 0;
++}
++void p5r_set_mode(p5r_core* c, p5r_mode m) {
++    if (m == c->mode || m < 0 || m >= P5R_MODE_COUNT) return;
++    // Pulses stay queued so the press that caused the switch still arrives.
++    int pulses[P5R_MAX_PULSES], n = c->pulseCount;
++    memcpy(pulses, c->pulses, sizeof(pulses));
++    p5r_reset(c);
++    memcpy(c->pulses, pulses, sizeof(pulses));
++    c->pulseCount = n;
++    c->mode = m;
++    c->hidden = false;
++    c->events |= P5R_EV_MODE;
++}
++
++// ---- Touches --------------------------------------------------------------
++static p5r_touch* find(p5r_core* c, uintptr_t id) {
++    for (int i = 0; i < P5R_MAX_TOUCHES; i++)
++        if (c->touches[i].role != R_NONE && c->touches[i].id == id) return &c->touches[i];
++    return NULL;
++}
++static bool has_role(const p5r_core* c, int role) {
++    for (int i = 0; i < P5R_MAX_TOUCHES; i++) if (c->touches[i].role == role) return true;
++    return false;
++}
++static void pulse(p5r_core* c, int flags, double now) {
++    if (c->pulseCount == P5R_MAX_PULSES) return;
++    if (c->pulseCount == 0) c->pulseStart = now;
++    c->pulses[c->pulseCount++] = flags;
++}
++static int hit_button(const p5r_core* c, float px, float py) {
++    if (c->hidden) return -1;
++    int best = -1; float bestDist = 1;
++    for (int i = 0; i < p5r_button_count(c->mode); i++) {
++        float x, y, d;
++        p5r_button_frame(c, p5r_get_button(c->mode, i), &x, &y, &d);
++        float dist = hypotf(px - x, py - y) / (d * 0.58f + 4);
++        if (dist < bestDist) { bestDist = dist; best = i; }
++    }
++    return best;
++}
++
++// The newest finger that moves the view has it
++static void camera_start(p5r_core* c, const p5r_touch* t) {
++    c->camTouch = t->id;
++    c->camBaseX = t->x;
++    c->camBaseY = t->y;
++}
++
++// A swipe through a menu. The finger pulls an anchor along and each step is one press, sent at a
++// speed the game can follow. The same distance is always the same number of steps, fast or slow.
++static void swipe_steps(p5r_core* c, p5r_touch* t, double now) {
++    float ox = t->x - t->x0, oy = t->y - t->y0;
++    float step = (t->stepped ? SWIPE_STEP : FIRST_STEP) * c->s;
++    if (t->axis == 0) {
++        if (fmaxf(fabsf(ox), fabsf(oy)) < step) return;
++        t->axis = fabsf(ox) > fabsf(oy) ? 1 : 2;
++    }
++    float* anchor = t->axis == 1 ? &t->x0 : &t->y0;
++    float at = t->axis == 1 ? t->x : t->y, off = at - *anchor;
++    if (fabsf(off) < step || c->pulseCount > 0) return;
++    pulse(c, t->axis == 1 ? (off > 0 ? P5R_RIGHT : P5R_LEFT) : (off > 0 ? P5R_DOWN : P5R_UP), now);
++    c->events |= P5R_EV_TICK;
++    t->stepped = t->moved = true;
++    *anchor += off > 0 ? step : -step;
++    // A fast finger leaves the anchor behind. Keep it close, so turning back works at once.
++    float far = 2.5f * SWIPE_STEP * c->s;
++    off = at - *anchor;
++    if (fabsf(off) > far) *anchor = at - (off > 0 ? far : -far);
++}
++
++void p5r_down(p5r_core* c, uintptr_t id, float x, float y, double now) {
++    p5r_touch* t = find(c, id);
++    c->lastInput = now;
++    for (int i = 0; t == NULL && i < P5R_MAX_TOUCHES; i++)
++        if (c->touches[i].role == R_NONE) t = &c->touches[i];
++    if (t == NULL) return;
++    memset(t, 0, sizeof(*t));
++    t->id = id; t->x0 = t->x = x; t->y0 = t->y = y; t->t0 = now;
++
++    float cx, cy;
++    for (int i = 0; i < P5R_TAB_COUNT; i++) {
++        p5r_tab_center(c, i, &cx, &cy);
++        if (fabsf(x - cx) <= 32 * c->s && y <= cy + 22 * c->s) {
++            t->role = R_TAB;
++            if (i != (int)c->mode) {
++                p5r_set_mode(c, (p5r_mode)i);   // clears every touch
++                c->events |= P5R_EV_PRESS;
++            } else {
++                // Tapping the open tab again clears the screen of buttons, and brings them back
++                bool hide = !c->hidden;
++                p5r_reset(c);
++                c->hidden = hide;
++                c->events |= P5R_EV_PRESS | P5R_EV_MODE;
++            }
++            return;
++        }
++    }
++    p5r_exit_center(c, &cx, &cy);
++    if (fabsf(x - cx) <= 22 * c->s && y <= cy + 22 * c->s) {
++        t->role = R_EXIT;
++        c->exitStart = now;
++        return;
++    }
++
++    int b = hit_button(c, x, y);
++    if (b >= 0) {
++        const p5r_button* btn = p5r_get_button(c->mode, b);
++        c->events |= P5R_EV_PRESS;
++        if (btn->kind == P5R_GOTO) {
++            t->role = R_NONE;
++            pulse(c, btn->flags, now);
++            p5r_set_mode(c, btn->target);
++            return;
++        }
++        t->role = R_BUTTON; t->index = b;
++        c->linger[b] = now + MIN_PRESS;
++        // axis remembers that this touch switched the latch on
++        if (btn->kind == P5R_LATCH) { t->axis = !c->latched[b]; c->latched[b] = true; }
++        return;
++    }
++    if (c->mode == P5R_EXPLORE || c->mode == P5R_MAP) {
++        if (x < c->w * STICK_SPLIT) {
++            if (has_role(c, R_STICK)) { t->role = R_NONE; return; }
++            t->role = R_STICK;
++            c->stickBaseX = x; c->stickBaseY = y;
++        } else {
++            t->role = R_CAMERA;
++            camera_start(c, t);
++        }
++    } else {
++        t->role = R_SWIPE;
++    }
++}
++
++static float clampf(float v, float m) { return v > m ? m : v < -m ? -m : v; }
++
++void p5r_move(p5r_core* c, uintptr_t id, float x, float y, double now) {
++    p5r_touch* t = find(c, id);
++    if (t == NULL) return;
++    c->lastInput = now;
++    t->x = x; t->y = y;
++    bool started = false;
++    if (hypotf(x - t->x0, y - t->y0) > TAP_SLOP && !t->moved && t->role != R_SWIPE) t->moved = started = true;
++    switch (t->role) {
++        case R_STICK: {
++            // The base follows a finger that runs past the rim
++            float r = P5R_STICK_RADIUS * c->s, ox = x - c->stickBaseX, oy = y - c->stickBaseY, len = hypotf(ox, oy);
++            if (len > r) { c->stickBaseX = x - ox / len * r; c->stickBaseY = y - oy / len * r; }
++            break;
++        }
++        case R_BUTTON:
++            // Like in mobile games, dragging off a button also turns the camera
++            if (c->mode != P5R_EXPLORE) break;
++            if (started) camera_start(c, t);
++            // fall through
++        case R_CAMERA:
++            if (c->camTouch == t->id) {
++                // A small stick under the finger. Its base follows, so turning back works at once.
++                float r = CAMERA_RADIUS * c->s, ox = x - c->camBaseX, oy = y - c->camBaseY, len = hypotf(ox, oy);
++                if (len > r) { c->camBaseX = x - ox / len * r; c->camBaseY = y - oy / len * r; }
++            }
++            break;
++        case R_SWIPE: swipe_steps(c, t, now); break;
++        default: break;
++    }
++}
++
++void p5r_up(p5r_core* c, uintptr_t id, bool cancelled, double now) {
++    p5r_touch* t = find(c, id);
++    if (t == NULL) return;
++    c->lastInput = now;
++    bool tap = !cancelled && !t->moved && hypotf(t->x - t->x0, t->y - t->y0) <= TAP_SLOP && now - t->t0 < 0.35;
++    if (t->role == R_BUTTON) {
++        const p5r_button* b = p5r_get_button(c->mode, t->index);
++        // Second tap, or letting go after a long hold, switches a latch off
++        if (b->kind == P5R_LATCH && (!t->axis || now - t->t0 > LATCH_HOLD || cancelled)) c->latched[t->index] = false;
++    } else if (t->role == R_CAMERA) {
++        if (tap) {
++            if (now - c->lastTap < DOUBLE_TAP) { pulse(c, P5R_B, now); c->lastTap = 0; c->events |= P5R_EV_TICK; }
++            else c->lastTap = now;
++        }
++    } else if (t->role == R_SWIPE) {
++        if (tap && c->mode == P5R_TALK) { pulse(c, P5R_A, now); c->events |= P5R_EV_TICK; }
++        // A flick is over before its presses are: send the steps it earned
++        else if (!cancelled && t->stepped) {
++            float off = t->axis == 1 ? t->x - t->x0 : t->y - t->y0;
++            int flag = t->axis == 1 ? (off > 0 ? P5R_RIGHT : P5R_LEFT) : (off > 0 ? P5R_DOWN : P5R_UP);
++            for (float left = fabsf(off); left >= SWIPE_STEP * c->s; left -= SWIPE_STEP * c->s) pulse(c, flag, now);
++        }
++    } else if (t->role == R_EXIT) {
++        c->exitStart = 0;
++    }
++    if (c->camTouch == id) c->camTouch = 0;
++    t->role = R_NONE;
++}
++
++// ---- Output ---------------------------------------------------------------
++static int held(const p5r_core* c, int i) {
++    for (int k = 0; k < P5R_MAX_TOUCHES; k++)
++        if (c->touches[k].role == R_BUTTON && c->touches[k].index == i) return 1;
++    return 0;
++}
++bool p5r_button_active(const p5r_core* c, int i, double now) {
++    if (i < 0 || i >= p5r_button_count(c->mode)) return false;
++    const p5r_button* b = p5r_get_button(c->mode, i);
++    if (b->kind == P5R_LATCH) return c->latched[i] || now < c->linger[i];
++    return held(c, i) || now < c->linger[i];
++}
++bool p5r_stick(const p5r_core* c, float* bx, float* by, float* dx, float* dy) {
++    for (int i = 0; i < P5R_MAX_TOUCHES; i++) if (c->touches[i].role == R_STICK) {
++        *bx = c->stickBaseX; *by = c->stickBaseY;
++        *dx = c->touches[i].x - *bx; *dy = c->touches[i].y - *by;
++        return true;
++    }
++    *bx = 128 * c->s; *by = c->h - 116 * c->s; *dx = *dy = 0;
++    return false;
++}
++float p5r_exit_progress(const p5r_core* c, double now) {
++    if (c->exitStart <= 0) return 0;
++    double p = (now - c->exitStart) / EXIT_HOLD;
++    return p < 0 ? 0 : p > 1 ? 1 : (float)p;
++}
++int p5r_take_events(p5r_core* c) { int e = c->events; c->events = 0; return e; }
++
++static int16_t axis(float v) { return (int16_t)lroundf(clampf(v, 1) * 0x7FFE); }
++
++bool p5r_tick(p5r_core* c, double now) {
++    p5r_output o; memset(&o, 0, sizeof(o));
++    double dt = now - c->lastTick;
++    if (!(dt > 0)) dt = 0;
++    if (dt > 0.05) dt = 0.05;
++    c->lastTick = now;
++
++    for (int i = 0; i < P5R_MAX_TOUCHES; i++)
++        if (c->touches[i].role == R_SWIPE) swipe_steps(c, &c->touches[i], now);
++
++    int f = 0;
++    for (int i = 0; i < p5r_button_count(c->mode); i++)
++        if (p5r_button_active(c, i, now)) f |= p5r_get_button(c->mode, i)->flags;
++
++    if (c->pulseCount > 0) {
++        double e = now - c->pulseStart;
++        if (e < PULSE_ON) f |= c->pulses[0];
++        else if (e >= PULSE_ON + PULSE_OFF) {
++            memmove(c->pulses, c->pulses + 1, (size_t)(--c->pulseCount) * sizeof(int));
++            c->pulseStart = now;
++            if (c->pulseCount > 0) f |= c->pulses[0];
++        }
++    }
++
++    float bx, by, dx, dy;
++    if (p5r_stick(c, &bx, &by, &dx, &dy)) {
++        float r = P5R_STICK_RADIUS * c->s, len = hypotf(dx, dy) / r;
++        if (len > STICK_DEAD) {
++            float m = fminf(1, 0.2f + 0.8f * (len - STICK_DEAD) / (0.9f - STICK_DEAD));
++            o.lx = axis(dx / (len * r) * m);
++            o.ly = axis(-dy / (len * r) * m);
++        }
++    }
++
++    float wantX = 0, wantY = 0;
++    const p5r_touch* cam = c->camTouch ? find(c, c->camTouch) : NULL;
++    if (cam && (cam->role == R_CAMERA || cam->moved)) {
++        float ox = cam->x - c->camBaseX, oy = cam->y - c->camBaseY, len = hypotf(ox, oy);
++        float dead = CAMERA_DEAD * c->s, r = CAMERA_RADIUS * c->s;
++        if (len > dead) {
++            float m = CAMERA_MIN + (1 - CAMERA_MIN) * powf(fminf(1, (len - dead) / (r - dead)), CAMERA_CURVE);
++            wantX = ox / len * m;
++            wantY = -oy / len * m * CAMERA_UP_DOWN;
++        }
++    }
++    float k = (float)(1 - exp(-dt / CAMERA_SMOOTH));
++    c->camX += (wantX - c->camX) * k;
++    c->camY += (wantY - c->camY) * k;
++    if (wantX == 0 && wantY == 0 && hypotf(c->camX, c->camY) < 0.08f) c->camX = c->camY = 0;
++    o.rx = axis(c->camX);
++    o.ry = axis(c->camY);
++
++    if (c->exitStart > 0 && now - c->exitStart >= EXIT_HOLD) {
++        p5r_reset(c);
++        c->events |= P5R_EV_EXIT;
++    }
++
++    o.lt = f & P5R_LT ? 0xFF : 0;
++    o.rt = f & P5R_RT ? 0xFF : 0;
++    o.flags = f & 0xFFFF;
++    bool changed = o.flags != c->out.flags || o.lt != c->out.lt || o.rt != c->out.rt || o.lx != c->out.lx ||
++                   o.ly != c->out.ly || o.rx != c->out.rx || o.ry != c->out.ry;
++    c->out = o;
++    return changed;
++}
++
++// ---- Artwork --------------------------------------------------------------
++void p5r_shard(int seed, float jitter, float* xy) {
++    uint32_t s = (uint32_t)seed * 2654435761u + 12345u;
++    for (int i = 0; i < P5R_SHARD_POINTS; i++) {
++        s = s * 1664525u + 1013904223u; float a = (float)(s >> 16) / 65535.0f;
++        s = s * 1664525u + 1013904223u; float b = (float)(s >> 16) / 65535.0f;
++        float ang = 2 * (float)M_PI * (i + (a - 0.5f) * 0.44f) / P5R_SHARD_POINTS;
++        float r = i % 2 ? 1 - b * jitter * 2 : 1;
++        xy[2 * i] = cosf(ang) * r; xy[2 * i + 1] = sinf(ang) * r;
++    }
++}
++
++#define ICON(n, ...) static const p5r_icon_part I_##n[] = { __VA_ARGS__ }
++ICON(action, {1,0,"M-3,-11H4L2,3H-2ZM-2.5,6H2.5V11H-2.5Z"});
++ICON(dash, {1,0,"M-11,-8L-3,0L-11,8H-6L2,0L-6,-8ZM0,-8L8,0L0,8H5L13,0L5,-8Z"});
++ICON(eye, {0,2.2f,"M-12,0Q0,-13 12,0Q0,13 -12,0Z"}, {1,0,"O0,0,4"});
++ICON(hook, {0,2.2f,"M-11,11L4,-4M-1,-9Q10,-12 9,1M4,-4L9,1M4,-4L-1,-9"});
++ICON(map, {0,1.9f,"M-11,-7L-4,-10L4,-7L11,-10V7L4,10L-4,7L-11,10ZM-4,-10V7M4,-7V10"});
++ICON(menu, {0,2.6f,"M-9,-7H9M-9,0H9M-9,7H4"});
++ICON(chat, {0,2,"M-10,-8H10V5H-1L-6,10V5H-10Z"});
++ICON(save, {0,2.2f,"M0,-10V3M-5,-2L0,4L5,-2M-10,5V10H10V5"});
++ICON(attack, {1,0,"M12,-12L10,-4L-3,8L-7,4L5,-9ZM-9,3L-2,10L-4,12L-7,9L-10,12L-12,10L-9,7L-11,5Z"});
++ICON(persona, {1,0,"M-13,-6Q0,-10 13,-6Q13,6 5,7Q2,7 0,3Q-2,7 -5,7Q-13,6 -13,-6ZM-9,-2Q-5,-4 -2,0Q-6,3 -9,-2ZM9,-2Q5,-4 2,0Q6,3 9,-2Z"});
++ICON(guard, {0,2.2f,"M0,-11L9,-8V0Q8,8 0,12Q-8,8 -9,0V-8Z"});
++ICON(item, {0,2.2f,"M-8,-3H8L10,11H-10ZM-4,-3Q-4,-11 0,-11Q4,-11 4,-3"});
++ICON(gun, {0,2.2f,"M-12,0H-5M5,0H12M0,-12V-5M0,5V12O0,0,8"}, {1,0,"O0,0,1.8"});
++ICON(baton, {0,2.2f,"M-10,-4H9L4,-9M10,4H-9L-4,9"});
++ICON(assist, {0,3.4f,"M0,-9V9M-9,0H9"});
++ICON(analyze, {0,2.3f,"O-2,-2,7.5"}, {0,3,"M4,4L11,11"});
++ICON(tactics, {0,2.2f,"M-8,12V-11"}, {1,0,"M-7,-11L10,-7L-7,0Z"});
++ICON(rush, {1,0,"M-11,-8L0,0L-11,8ZM0,-8L11,0L0,8Z"});
++ICON(show, {1,0,"M0,-12L2.94,-4.05L11.41,-3.71L4.76,1.55L7.05,9.71L0,5L-7.05,9.71L-4.76,1.55L-11.41,-3.71L-2.94,-4.05Z"});
++ICON(auto, {1,0,"M-5,-8L8,0L-5,8Z"}, {0,2.6f,"M-10,-8V8"});
++ICON(log, {0,2.2f,"M-10,-7H-9M-4,-7H10M-10,0H-9M-4,0H10M-10,7H-9M-4,7H10"});
++ICON(ok, {0,3.4f,"M-10,0L-3,8L11,-8"});
++ICON(back, {0,2.6f,"M-3,-9L-11,-2L-3,5M-10,-2H4Q11,-1 9,9"});
++ICON(info, {1,0,"M-2.5,-11H2.5V-6H-2.5ZM-2.5,-3H2.5V11H-2.5Z"});
++ICON(more, {1,0,"O-8,0,2.6O0,0,2.6O8,0,2.6"});
++ICON(up, {0,3,"M-9,5L0,-5L9,5"});
++ICON(down, {0,3,"M-9,-5L0,5L9,-5"});
++ICON(left, {0,3,"M5,-9L-5,0L5,9"});
++ICON(right, {0,3,"M-5,-9L5,0L-5,9"});
++#define E_(n) {#n, I_##n, N(I_##n)}
++static const struct { const char* name; const p5r_icon_part* p; int n; } ICONS[] = {
++    E_(action),E_(dash),E_(eye),E_(hook),E_(map),E_(menu),E_(chat),E_(save),E_(attack),E_(persona),E_(guard),
++    E_(item),E_(gun),E_(baton),E_(assist),E_(analyze),E_(tactics),E_(rush),E_(show),E_(auto),E_(log),E_(ok),
++    E_(back),E_(up),E_(down),E_(info),E_(more),E_(left),E_(right)
++};
++int p5r_icon(const char* name, const p5r_icon_part** parts) {
++    for (int i = 0; i < N(ICONS); i++)
++        if (strcmp(ICONS[i].name, name) == 0) { *parts = ICONS[i].p; return ICONS[i].n; }
++    *parts = NULL;
++    return 0;
++}
++
++bool p5r_parse_path(const char* d, p5r_path_cb cb, void* ctx) {
++    float cx = 0, cy = 0, sx = 0, sy = 0;
++    while (*d) {
++        char op = *d++;
++        int n = op == 'M' || op == 'L' ? 2 : op == 'H' || op == 'V' ? 1 : op == 'Q' ? 4 : op == 'O' ? 3 : op == 'Z' ? 0 : -1;
++        if (n < 0) return false;
++        float v[4] = {0};
++        for (int i = 0; i < n; i++) {
++            while (*d == ' ' || *d == ',') d++;
++            char* end;
++            v[i] = strtof(d, &end);
++            if (end == d) return false;
++            d = end;
++        }
++        if (op == 'H') { v[1] = cy; op = 'L'; }
++        else if (op == 'V') { v[1] = v[0]; v[0] = cx; op = 'L'; }
++        cb(ctx, op, v);
++        if (op == 'M') { sx = v[0]; sy = v[1]; }
++        if (op == 'M' || op == 'L') { cx = v[0]; cy = v[1]; }
++        else if (op == 'Q') { cx = v[2]; cy = v[3]; }
++        else if (op == 'Z') { cx = sx; cy = sy; }
++    }
++    return true;
++}
+diff --git a/protocol/p5r/src/P5RCore.h b/protocol/p5r/src/P5RCore.h
+new file mode 100644
+index 000000000..424b46612
+--- /dev/null
++++ b/protocol/p5r/src/P5RCore.h
+@@ -0,0 +1,108 @@
++//  P5RCore.h - platform independent layout, hit testing and gesture logic for
++//  the mobile-style Persona 5 Royal touch controls. No UIKit here, so it can be
++//  unit tested anywhere. Must be used from a single thread.
++//  Part of a modified Moonlight iOS build. GPLv3.
++#ifndef P5R_CORE_H
++#define P5R_CORE_H
++#include <stdbool.h>
++#include <stdint.h>
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++// Same values as Limelight.h (checked at compile time in P5ROverlay.m)
++enum {
++    P5R_A = 0x1000, P5R_B = 0x2000, P5R_X = 0x4000, P5R_Y = 0x8000,
++    P5R_UP = 0x0001, P5R_DOWN = 0x0002, P5R_LEFT = 0x0004, P5R_RIGHT = 0x0008,
++    P5R_LB = 0x0100, P5R_RB = 0x0200, P5R_START = 0x0010, P5R_VIEW = 0x0020,
++    P5R_L3 = 0x0040, P5R_R3 = 0x0080,
++    // Not real button flags, translated to the analog triggers
++    P5R_LT = 0x10000, P5R_RT = 0x20000
++};
++
++// The first P5R_TAB_COUNT screens have a tab. The map opens with its button.
++typedef enum { P5R_EXPLORE, P5R_BATTLE, P5R_TALK, P5R_MENU, P5R_MAP, P5R_MODE_COUNT } p5r_mode;
++enum { P5R_TAB_COUNT = 4 };
++// A GOTO button is tapped once and then the screen `target` opens
++typedef enum { P5R_HOLD, P5R_LATCH, P5R_GOTO } p5r_kind;
++
++typedef struct {
++    const char* icon;
++    const char* label;
++    float x, y, d;      // Centre and diameter on an 874 x 402 pt screen
++    int seed;           // Shape of the shard
++    int flags;
++    p5r_kind kind;
++    bool hot;           // The big red one
++    p5r_mode target;
++} p5r_button;
++
++#define P5R_MAX_BUTTONS 12
++#define P5R_MAX_TOUCHES 10
++#define P5R_MAX_PULSES 6
++#define P5R_STICK_RADIUS 56.0f
++#define P5R_SHARD_POINTS 9
++
++enum { P5R_EV_PRESS = 1, P5R_EV_TICK = 2, P5R_EV_MODE = 4, P5R_EV_EXIT = 8 };
++
++typedef struct { int flags; uint8_t lt, rt; int16_t lx, ly, rx, ry; } p5r_output;
++
++typedef struct {
++    uintptr_t id;
++    int role, index, axis;
++    bool moved, stepped;
++    float x0, y0, x, y;
++    double t0;
++} p5r_touch;
++
++typedef struct {
++    float w, h, s;
++    p5r_mode mode;
++    bool hidden;        // Buttons are off the screen, sticks and swipes still work
++    p5r_touch touches[P5R_MAX_TOUCHES];
++    double linger[P5R_MAX_BUTTONS];
++    bool latched[P5R_MAX_BUTTONS];
++    int pulses[P5R_MAX_PULSES], pulseCount;
++    double pulseStart;
++    float stickBaseX, stickBaseY;
++    float camBaseX, camBaseY, camX, camY;
++    uintptr_t camTouch;
++    double lastTick, lastTap, lastInput, exitStart;
++    int events;
++    p5r_output out;
++} p5r_core;
++
++void p5r_init(p5r_core* c, float w, float h);
++void p5r_resize(p5r_core* c, float w, float h);
++void p5r_set_mode(p5r_core* c, p5r_mode mode);
++void p5r_reset(p5r_core* c);
++
++void p5r_down(p5r_core* c, uintptr_t id, float x, float y, double now);
++void p5r_move(p5r_core* c, uintptr_t id, float x, float y, double now);
++void p5r_up(p5r_core* c, uintptr_t id, bool cancelled, double now);
++
++// Advances time and recomputes c->out. Returns true if the output changed.
++bool p5r_tick(p5r_core* c, double now);
++int p5r_take_events(p5r_core* c);
++
++// Queries used for drawing
++int p5r_button_count(p5r_mode mode);
++const p5r_button* p5r_get_button(p5r_mode mode, int i);
++void p5r_button_frame(const p5r_core* c, const p5r_button* b, float* x, float* y, float* d);
++bool p5r_button_active(const p5r_core* c, int i, double now);
++void p5r_tab_center(const p5r_core* c, int i, float* x, float* y);
++void p5r_exit_center(const p5r_core* c, float* x, float* y);
++float p5r_exit_progress(const p5r_core* c, double now);
++bool p5r_stick(const p5r_core* c, float* baseX, float* baseY, float* dx, float* dy);
++void p5r_shard(int seed, float jitter, float* xy);   // P5R_SHARD_POINTS pairs, radius 1
++
++// Tiny path language: absolute M L H V Q Z plus O cx,cy,r for a circle
++typedef struct { bool fill; float width; const char* d; } p5r_icon_part;
++int p5r_icon(const char* name, const p5r_icon_part** parts);
++typedef void (*p5r_path_cb)(void* ctx, char op, const float* v);
++bool p5r_parse_path(const char* d, p5r_path_cb cb, void* ctx);
++
++#ifdef __cplusplus
++}
++#endif
++#endif
+diff --git a/protocol/p5r/src/lib.rs b/protocol/p5r/src/lib.rs
+new file mode 100644
+index 000000000..739efed73
+--- /dev/null
++++ b/protocol/p5r/src/lib.rs
+@@ -0,0 +1,552 @@
++//! Mobile-style touch controls for Persona 5 Royal: safe Rust around `P5RCore.c`, the same file the
++//! P5R Stream build of Moonlight uses. Pure logic, no I/O and no clock: callers pass `now` in
++//! seconds. Points are the window's, from its top left corner.
++
++use std::ffi::{CStr, c_char, c_int, c_void};
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
++struct RawOutput {
++    flags: c_int,
++    lt: u8,
++    rt: u8,
++    lx: i16,
++    ly: i16,
++    rx: i16,
++    ry: i16,
++}
++
++#[repr(C)]
++#[derive(Clone, Copy, Debug, Default)]
++struct RawView {
++    mode: c_int,
++    hidden: c_int,
++    scale: f32,
++    width: f32,
++    height: f32,
++    last_input: f64,
++    out: RawOutput,
++}
++
++#[repr(C)]
++struct RawButton {
++    icon: *const c_char,
++    label: *const c_char,
++    x: f32,
++    y: f32,
++    d: f32,
++    seed: c_int,
++    flags: c_int,
++    kind: c_int,
++    hot: bool,
++    target: c_int,
++}
++
++#[repr(C)]
++struct RawIconPart {
++    fill: bool,
++    width: f32,
++    d: *const c_char,
++}
++
++type Core = c_void;
++
++unsafe extern "C" {
++    fn p5r_shim_size() -> usize;
++    fn p5r_shim_view(core: *const Core, view: *mut RawView);
++    fn p5r_shim_idle(core: *mut Core, now: f64);
++    fn p5r_init(core: *mut Core, w: f32, h: f32);
++    fn p5r_resize(core: *mut Core, w: f32, h: f32);
++    fn p5r_reset(core: *mut Core);
++    fn p5r_down(core: *mut Core, id: usize, x: f32, y: f32, now: f64);
++    fn p5r_move(core: *mut Core, id: usize, x: f32, y: f32, now: f64);
++    fn p5r_up(core: *mut Core, id: usize, cancelled: bool, now: f64);
++    fn p5r_tick(core: *mut Core, now: f64) -> bool;
++    fn p5r_take_events(core: *mut Core) -> c_int;
++    fn p5r_button_count(mode: c_int) -> c_int;
++    fn p5r_get_button(mode: c_int, i: c_int) -> *const RawButton;
++    fn p5r_button_frame(core: *const Core, b: *const RawButton, x: *mut f32, y: *mut f32, d: *mut f32);
++    fn p5r_button_active(core: *const Core, i: c_int, now: f64) -> bool;
++    fn p5r_tab_center(core: *const Core, i: c_int, x: *mut f32, y: *mut f32);
++    fn p5r_exit_center(core: *const Core, x: *mut f32, y: *mut f32);
++    fn p5r_stick(core: *const Core, bx: *mut f32, by: *mut f32, dx: *mut f32, dy: *mut f32) -> bool;
++    fn p5r_shard(seed: c_int, jitter: f32, xy: *mut f32);
++    fn p5r_icon(name: *const c_char, parts: *mut *const RawIconPart) -> c_int;
++    fn p5r_parse_path(
++        d: *const c_char,
++        cb: extern "C" fn(*mut c_void, c_char, *const f32),
++        ctx: *mut c_void,
++    ) -> bool;
++}
++
++const SHARD_POINTS: usize = 9;
++const EVENT_PRESS: c_int = 1;
++const EVENT_TICK: c_int = 2;
++/// Seconds without a touch until the controls fade.
++const IDLE: f64 = 6.0;
++
++/// What the PC gets: Moonlight's button flags, triggers and sticks (up and right positive).
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct State {
++    pub buttons: u32,
++    pub triggers: (u8, u8),
++    pub left: (i16, i16),
++    pub right: (i16, i16),
++}
++
++/// A button to draw.
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Button {
++    pub icon: &'static str,
++    pub label: &'static str,
++    pub center: (f32, f32),
++    pub diameter: f32,
++    pub seed: i32,
++    /// The big red one.
++    pub hot: bool,
++    pub active: bool,
++}
++
++#[derive(Clone, Copy, Debug, PartialEq)]
++pub struct Stick {
++    pub live: bool,
++    pub base: (f32, f32),
++    pub radius: f32,
++    pub offset: (f32, f32),
++}
++
++/// What a touch asked of the app.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Asked {
++    pub press_haptic: bool,
++    pub tick_haptic: bool,
++    pub control_center: bool,
++    /// Change between these controls and the ordinary gamepad.
++    pub switch: bool,
++}
++
++pub const TABS: [&str; 4] = ["EXPLORE", "BATTLE", "TALK", "MENU"];
++/// The middle of the switch to the other controls, left of the tabs.
++const SWITCH_X: f32 = -166.0;
++
++pub struct Pad {
++    core: Box<[u64]>,
++    now: f64,
++    /// The finger on the Control Center button: it opens when that lifts.
++    menu_finger: Option<usize>,
++}
++
++impl Default for Pad {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl Pad {
++    pub fn new() -> Self {
++        // SAFETY: a query without arguments.
++        let size = unsafe { p5r_shim_size() };
++        let mut pad = Self {
++            core: vec![0u64; size.div_ceil(8)].into_boxed_slice(),
++            now: 0.0,
++            menu_finger: None,
++        };
++        // SAFETY: `core` is as large as p5r_core and aligned for its doubles.
++        unsafe { p5r_init(pad.raw_mut(), 874.0, 402.0) };
++        pad
++    }
++
++    fn raw(&self) -> *const Core {
++        self.core.as_ptr().cast()
++    }
++
++    fn raw_mut(&mut self) -> *mut Core {
++        self.core.as_mut_ptr().cast()
++    }
++
++    fn view(&self) -> RawView {
++        let mut view = RawView::default();
++        // SAFETY: an initialised core and a matching view.
++        unsafe { p5r_shim_view(self.raw(), &mut view) };
++        view
++    }
++
++    /// Follows the window. A new size lets go of everything.
++    pub fn set_size(&mut self, w: f32, h: f32) {
++        let view = self.view();
++        if (view.width - w).abs() > 0.5 || (view.height - h).abs() > 0.5 {
++            // SAFETY: an initialised core.
++            unsafe { p5r_resize(self.raw_mut(), w, h) };
++        }
++    }
++
++    /// Lets go of everything. The screen that is open stays.
++    pub fn release(&mut self) {
++        self.menu_finger = None;
++        let now = self.now;
++        // SAFETY: an initialised core.
++        unsafe {
++            p5r_reset(self.raw_mut());
++            p5r_tick(self.raw_mut(), now);
++            p5r_shim_idle(self.raw_mut(), now);
++        }
++    }
++
++    fn asked(&mut self) -> Asked {
++        // SAFETY: an initialised core.
++        let events = unsafe { p5r_take_events(self.raw_mut()) };
++        Asked {
++            press_haptic: events & EVENT_PRESS != 0,
++            tick_haptic: events & EVENT_TICK != 0,
++            ..Asked::default()
++        }
++    }
++
++    pub fn down(&mut self, finger: u64, x: f32, y: f32, now: f64) -> Asked {
++        self.now = now;
++        // Zero means no finger to the core.
++        let id = finger as usize + 1;
++        if self.on_switch(x, y) {
++            return Asked {
++                press_haptic: true,
++                switch: true,
++                ..Asked::default()
++            };
++        }
++        if self.near(self.menu_center(), x, y) {
++            self.menu_finger = Some(id);
++            // SAFETY: an initialised core.
++            unsafe { p5r_shim_idle(self.raw_mut(), now) };
++            return Asked::default();
++        }
++        // SAFETY: an initialised core.
++        unsafe { p5r_down(self.raw_mut(), id, x, y, now) };
++        self.asked()
++    }
++
++    pub fn motion(&mut self, finger: u64, x: f32, y: f32, now: f64) -> Asked {
++        self.now = now;
++        // SAFETY: an initialised core. It ignores fingers it does not know.
++        unsafe { p5r_move(self.raw_mut(), finger as usize + 1, x, y, now) };
++        self.asked()
++    }
++
++    pub fn up(&mut self, finger: u64, cancelled: bool, now: f64) -> Asked {
++        self.now = now;
++        let id = finger as usize + 1;
++        if self.menu_finger == Some(id) {
++            self.menu_finger = None;
++            return Asked {
++                press_haptic: !cancelled,
++                control_center: !cancelled,
++                ..Asked::default()
++            };
++        }
++        // SAFETY: an initialised core. It ignores fingers it does not know.
++        unsafe { p5r_up(self.raw_mut(), id, cancelled, now) };
++        self.asked()
++    }
++
++    /// Advances taps, swipes and the camera. Call it on every pass of the frame loop.
++    pub fn tick(&mut self, now: f64) -> Asked {
++        self.now = now;
++        // SAFETY: an initialised core.
++        unsafe { p5r_tick(self.raw_mut(), now) };
++        self.asked()
++    }
++
++    pub fn state(&self) -> State {
++        let out = self.view().out;
++        State {
++            buttons: out.flags as u32,
++            triggers: (out.lt, out.rt),
++            left: (out.lx, out.ly),
++            right: (out.rx, out.ry),
++        }
++    }
++
++    pub fn scale(&self) -> f32 {
++        self.view().scale
++    }
++
++    /// The buttons are off the screen until the open tab is tapped again.
++    pub fn hidden(&self) -> bool {
++        self.view().hidden != 0
++    }
++
++    /// Nobody has touched the controls for a while.
++    pub fn idle(&self) -> bool {
++        self.now - self.view().last_input > IDLE
++    }
++
++    /// The tab that is lit. The map belongs to exploring.
++    pub fn open_tab(&self) -> usize {
++        usize::try_from(self.view().mode)
++            .ok()
++            .filter(|&mode| mode < TABS.len())
++            .unwrap_or(0)
++    }
++
++    pub fn tab_center(&self, i: usize) -> (f32, f32) {
++        let (mut x, mut y) = (0.0, 0.0);
++        // SAFETY: an initialised core and two floats.
++        unsafe { p5r_tab_center(self.raw(), i as c_int, &mut x, &mut y) };
++        (x, y)
++    }
++
++    /// The middle of the button that opens the Control Center.
++    pub fn menu_center(&self) -> (f32, f32) {
++        let (mut x, mut y) = (0.0, 0.0);
++        // SAFETY: an initialised core and two floats.
++        unsafe { p5r_exit_center(self.raw(), &mut x, &mut y) };
++        (x, y)
++    }
++
++    pub fn switch_center(&self) -> (f32, f32) {
++        let view = self.view();
++        (view.width / 2.0 + SWITCH_X * view.scale, 20.0 * view.scale)
++    }
++
++    fn near(&self, (cx, cy): (f32, f32), x: f32, y: f32) -> bool {
++        let s = self.scale();
++        (x - cx).abs() <= 26.0 * s && y <= cy + 22.0 * s
++    }
++
++    pub fn on_switch(&self, x: f32, y: f32) -> bool {
++        self.near(self.switch_center(), x, y)
++    }
++
++    pub fn buttons(&self) -> impl Iterator<Item = Button> + '_ {
++        let view = self.view();
++        let count = if view.hidden != 0 {
++            0
++        } else {
++            // SAFETY: any number is allowed.
++            unsafe { p5r_button_count(view.mode) }
++        };
++        (0..count).map(move |i| {
++            // SAFETY: `i` is below the count, so this is an entry of a static table whose strings
++            // are static ASCII too.
++            unsafe {
++                let b = &*p5r_get_button(view.mode, i);
++                let (mut x, mut y, mut d) = (0.0, 0.0, 0.0);
++                p5r_button_frame(self.raw(), b, &mut x, &mut y, &mut d);
++                Button {
++                    icon: text(b.icon),
++                    label: text(b.label),
++                    center: (x, y),
++                    diameter: d,
++                    seed: b.seed,
++                    hot: b.hot,
++                    active: p5r_button_active(self.raw(), i, self.now),
++                }
++            }
++        })
++    }
++
++    /// The movement stick, on the screens that have one.
++    pub fn stick(&self) -> Option<Stick> {
++        let view = self.view();
++        let (mut bx, mut by, mut dx, mut dy) = (0.0, 0.0, 0.0, 0.0);
++        // SAFETY: an initialised core and four floats.
++        let live = unsafe { p5r_stick(self.raw(), &mut bx, &mut by, &mut dx, &mut dy) };
++        (live || (view.mode == 0 && view.hidden == 0)).then_some(Stick {
++            live,
++            base: (bx, by),
++            radius: 56.0 * view.scale,
++            offset: (dx, dy),
++        })
++    }
++
++    /// Changes whenever the controls look different.
++    pub fn look(&self) -> u64 {
++        use std::hash::{Hash, Hasher};
++        let view = self.view();
++        let mut hasher = std::collections::hash_map::DefaultHasher::new();
++        (view.mode, view.hidden, self.idle()).hash(&mut hasher);
++        (view.width.to_bits(), view.height.to_bits()).hash(&mut hasher);
++        for button in self.buttons() {
++            button.active.hash(&mut hasher);
++        }
++        if let Some(stick) = self.stick() {
++            for v in [stick.base.0, stick.base.1, stick.offset.0, stick.offset.1] {
++                v.to_bits().hash(&mut hasher);
++            }
++        }
++        hasher.finish()
++    }
++}
++
++/// # Safety
++/// `s` is a static, NUL-terminated string.
++unsafe fn text(s: *const c_char) -> &'static str {
++    // SAFETY: the caller's promise.
++    unsafe { CStr::from_ptr(s) }.to_str().unwrap_or_default()
++}
++
++/// The corners of a button's shape, on and inside a circle of radius 1. Convex to within a
++/// hundredth for the jitter used here, so it fills as a fan.
++pub fn shard(seed: i32, jitter: f32) -> [(f32, f32); SHARD_POINTS] {
++    let mut xy = [0.0f32; SHARD_POINTS * 2];
++    // SAFETY: room for all points.
++    unsafe { p5r_shard(seed, jitter, xy.as_mut_ptr()) };
++    std::array::from_fn(|i| (xy[2 * i], xy[2 * i + 1]))
++}
++
++/// One part of an icon as lines, in a box from -16 to 16.
++#[derive(Clone, Debug, Default)]
++pub struct IconPart {
++    pub fill: bool,
++    pub width: f32,
++    pub lines: Vec<Vec<(f32, f32)>>,
++}
++
++extern "C" fn path_step(ctx: *mut c_void, op: c_char, v: *const f32) {
++    // SAFETY: `icon` passes its own vector, and the parser four floats, for the length of the call.
++    let (lines, v) = unsafe { (&mut *ctx.cast::<Vec<Vec<(f32, f32)>>>(), &*v.cast::<[f32; 4]>()) };
++    match op as u8 {
++        b'M' => lines.push(vec![(v[0], v[1])]),
++        b'O' => lines.push(
++            (0..=32)
++                .map(|i| {
++                    let (sin, cos) = (i as f32 / 32.0 * std::f32::consts::TAU).sin_cos();
++                    (v[0] + v[2] * cos, v[1] + v[2] * sin)
++                })
++                .collect(),
++        ),
++        op => {
++            let Some(line) = lines.last_mut() else {
++                return;
++            };
++            match op {
++                b'L' => line.push((v[0], v[1])),
++                b'Z' => line.push(line[0]),
++                b'Q' => {
++                    let from = line[line.len() - 1];
++                    line.extend((1..=12).map(|i| {
++                        let t = i as f32 / 12.0;
++                        let (a, b, c) = ((1.0 - t) * (1.0 - t), 2.0 * t * (1.0 - t), t * t);
++                        (a * from.0 + b * v[0] + c * v[2], a * from.1 + b * v[1] + c * v[3])
++                    }));
++                }
++                _ => {}
++            }
++        }
++    }
++}
++
++pub fn icon(name: &str) -> Vec<IconPart> {
++    let Ok(name) = std::ffi::CString::new(name) else {
++        return Vec::new();
++    };
++    let mut parts = std::ptr::null();
++    // SAFETY: a NUL-terminated name; the parts are a static table of the count returned.
++    unsafe {
++        let count = p5r_icon(name.as_ptr(), &mut parts);
++        (0..count.max(0) as usize)
++            .map(|i| {
++                let part = &*parts.add(i);
++                let mut lines: Vec<Vec<(f32, f32)>> = Vec::new();
++                p5r_parse_path(part.d, path_step, (&raw mut lines).cast());
++                IconPart {
++                    fill: part.fill,
++                    width: part.width,
++                    lines,
++                }
++            })
++            .collect()
++    }
++}
++
++/// Whether a stream is likely to be the game: by its own title, or a launcher it can be started from.
++pub fn offered_for(app: &str) -> bool {
++    let app = app.to_lowercase();
++    is_game(&app) || ["desktop", "steam", "big picture", "playnite"].iter().any(|name| app.contains(name))
++}
++
++pub fn is_game(app: &str) -> bool {
++    let app = app.to_lowercase();
++    ["persona 5", "persona5", "p5r"].iter().any(|name| app.contains(name))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    fn at(pad: &Pad, icon: &str) -> (f32, f32) {
++        pad.buttons().find(|b| b.icon == icon).unwrap().center
++    }
++
++    #[test]
++    fn a_tap_arrives_and_lets_go() {
++        let mut pad = Pad::new();
++        pad.set_size(874.0, 402.0);
++        let (x, y) = at(&pad, "action");
++        assert!(pad.down(0, x, y, 10.0).press_haptic);
++        pad.up(0, false, 10.001);
++        pad.tick(10.02);
++        assert_eq!(pad.state().buttons, 0x1000);
++        assert!(pad.buttons().any(|b| b.icon == "action" && b.active));
++        pad.tick(10.2);
++        assert_eq!(pad.state(), State::default());
++    }
++
++    #[test]
++    fn finger_zero_moves_the_camera_and_the_stick() {
++        let mut pad = Pad::new();
++        pad.down(0, 500.0, 200.0, 1.0);
++        pad.motion(0, 580.0, 200.0, 1.01);
++        pad.down(1, 100.0, 300.0, 1.02);
++        pad.motion(1, 100.0, 200.0, 1.03);
++        for i in 0..60 {
++            pad.tick(1.04 + f64::from(i) / 60.0);
++        }
++        let state = pad.state();
++        assert!(state.right.0 > 30000 && state.left.1 > 32000, "{state:?}");
++        assert!(pad.stick().unwrap().live);
++        pad.release();
++        assert_eq!(pad.state(), State::default());
++    }
++
++    #[test]
++    fn the_corner_buttons_ask_the_app_and_send_nothing() {
++        let mut pad = Pad::new();
++        let (x, y) = pad.menu_center();
++        assert_eq!(pad.down(3, x, y, 1.0), Asked::default());
++        assert!(pad.up(3, false, 1.1).control_center);
++        let (x, y) = pad.switch_center();
++        assert!(pad.down(3, x, y, 2.0).switch);
++        pad.up(3, false, 2.1);
++        pad.tick(2.2);
++        assert_eq!(pad.state(), State::default());
++    }
++
++    #[test]
++    fn every_button_has_an_icon_and_every_shape_fills_as_a_fan() {
++        let mut pad = Pad::new();
++        for tab in 0..TABS.len() {
++            let (x, y) = pad.tab_center(tab);
++            if tab != pad.open_tab() {
++                pad.down(1, x, y, tab as f64 + 1.0);
++                pad.up(1, false, tab as f64 + 1.1);
++            }
++            assert_eq!(pad.open_tab(), tab);
++            for button in pad.buttons() {
++                assert!(icon(button.icon).iter().any(|p| !p.lines.is_empty()), "{button:?}");
++                let p = shard(button.seed, 0.1);
++                for i in 0..p.len() {
++                    let (a, b, c) = (p[i], p[(i + 1) % p.len()], p[(i + 2) % p.len()]);
++                    let cross = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0);
++                    assert!(cross > -0.01, "{} corner {i}: {cross}", button.icon);
++                }
++            }
++        }
++    }
++
++    #[test]
++    fn the_game_is_known_by_its_title() {
++        assert!(is_game("Persona 5 Royal") && is_game("P5R"));
++        assert!(!is_game("Persona 3 Reload") && !is_game("Desktop"));
++        assert!(offered_for("Desktop") && offered_for("Steam Big Picture") && !offered_for("Hades"));
++    }
++}
+diff --git a/protocol/p5r/src/shim.c b/protocol/p5r/src/shim.c
+new file mode 100644
+index 000000000..698538018
+--- /dev/null
++++ b/protocol/p5r/src/shim.c
+@@ -0,0 +1,17 @@
++// What lib.rs needs of p5r_core without knowing how it is laid out.
++#include "P5RCore.h"
++#include <stddef.h>
++
++typedef struct { int mode, hidden; float scale, width, height; double last_input; p5r_output out; } p5r_view;
++
++size_t p5r_shim_size(void) { return sizeof(p5r_core); }
++void p5r_shim_view(const p5r_core* c, p5r_view* v) {
++    v->mode = c->mode;
++    v->hidden = c->hidden;
++    v->scale = c->s;
++    v->width = c->w;
++    v->height = c->h;
++    v->last_input = c->lastInput;
++    v->out = c->out;
++}
++void p5r_shim_idle(p5r_core* c, double now) { c->lastInput = now; }
